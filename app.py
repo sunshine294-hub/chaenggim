@@ -184,6 +184,9 @@ if r is not None and st.session_state.get("saved_id") is not None:
         for it in items:
             amt = f'<p class="big">예상: {html.escape(it["amount"])}</p>' if it["amount"] else ""
             how = f'<div class="field">할 일: {html.escape(it["how"])}</div>' if it["how"] else ""
+            if it.get("steps"):
+                how += ('<div class="field"><b>신청 방법</b><ol>' + "".join(
+                    f'<li><b>{html.escape(lbl)}</b>: {html.escape(txt)}</li>' for lbl, txt in it["steps"]) + "</ol></div>")
             st.markdown(f'<div class="card"><p class="big">{"ℹ️" if it["applies"] is None else ("✅" if it["applies"] else "⛔")} {html.escape(it["name"])}</p>'
                         f'<div class="field">{html.escape(it["why"])}</div>{amt}{how}'
                         f'<div class="muted">근거: {html.escape(it["law"])}</div></div>', unsafe_allow_html=True)

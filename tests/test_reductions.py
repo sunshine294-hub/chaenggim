@@ -65,9 +65,11 @@ def test_electricity_mild_disability_not_eligible():
     assert check("electricity", ["disabled"], 48620) == []
 
 
-def test_gas_targets_and_no_amount_invented():
+def test_gas_targets_and_only_official_range():
     items = check("gas", ["three_kids", "minor"], 67749)
-    assert len(items) == 1 and "다자녀" in items[0]["why"] and items[0]["amount"] is None
+    # 자격별 금액 표는 공개돼 있지 않아 정부24에 나온 전체 범위만 보여 준다(계산한 금액 없음)
+    assert len(items) == 1 and "다자녀" in items[0]["why"]
+    assert items[0]["amount"] == "자격에 따라 겨울(12~3월) 월 18,000~148,000원, 그 밖의 달 월 2,470~9,900원 범위"
     assert check("gas", ["big_family", "newborn"], 67749) == []  # 가스는 대가족·출산 경감 없음
 
 
@@ -95,3 +97,37 @@ def test_reduction_numbers_pass_number_guard():
 
     src = check_text("electricity", ["livelihood", "three_kids"], 48620)
     assert unsupported("월 16,000원까지 할인돼요. 이번 달 약 14,586원 할인.", [src]) == []
+
+
+STEP_LABELS = ["어디에", "무엇을 내나", "언제까지", "그다음"]
+
+
+def test_every_applicable_item_has_application_steps():
+    """판별된 제도마다 어디에·무엇을·언제까지·그다음 절차가 붙는다(차단·안내 항목 제외)."""
+    cases = [("fine", ["livelihood", "unemployed"]), ("local_tax", ["disaster"]),
+             ("health_insurance", ["health_arrears_3"]), ("electricity", ["livelihood", "three_kids", "life_support"]),
+             ("gas", ["near_poor"])]
+    for doc, conds in cases:
+        for it in check(doc, conds, 50000):
+            if it["applies"]:
+                labels = [l for l, _ in it["steps"]]
+                assert labels[0] == "어디에" and labels[-1] == "그다음", (doc, it["name"])
+                assert set(labels) <= set(STEP_LABELS)
+            else:
+                assert it["steps"] == []
+
+
+def test_steps_follow_official_rules():
+    local = check("local_tax", ["disaster"])[0]
+    assert "납부기한 3일 전까지" in dict(local["steps"])["언제까지"]  # 지방세징수법 시행령 제32조①
+    health = check("health_insurance", ["health_arrears_3"])[0]
+    assert "별지 제31호서식" in dict(health["steps"])["무엇을 내나"] and "24회" in dict(health["steps"])["그다음"]
+    split = [i for i in check("fine", ["unemployed"]) if i["name"].startswith("분할")][0]
+    assert "별지 제1호서식" in dict(split["steps"])["무엇을 내나"] and "20일" in dict(split["steps"])["그다음"]
+    half = [i for i in check("fine", ["livelihood"]) if i["name"].startswith("사회적")][0]
+    assert "의견제출 기한" in dict(half["steps"])["언제까지"]
+    assert check("fine", ["livelihood", "fine_arrears"])[1]["steps"] == []  # 체납 중이면 절차 안내 없음
+    elec = check("electricity", ["life_support"])[0]
+    assert "진단서" in dict(elec["steps"])["무엇을 내나"]
+    assert "따로 낼 필요가 없어요" in dict(check("electricity", ["livelihood"])[0]["steps"])["무엇을 내나"]
+    assert "· 어디에:" in check_text("gas", ["three_kids"])
