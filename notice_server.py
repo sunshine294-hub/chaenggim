@@ -1,0 +1,297 @@
+"""챙김 MCP 서버(notice): Claude가 쓰는 도구 3개와, 앱이 직접 쓰는 기한 DB 함수.
+
+Claude에게 열린 도구 (mcp__notice__*)
+- retrieve(query)            : Bedrock Knowledge Base에서 법령·감경 안내 문단 검색
+- estimate_penalty(...)      : 과태료·지방세·건강보험료를 늦게 낼 때 금액을 코드로 계산
+- list_deadlines()           : 이 가구의 기한 목록(읽기 전용)
+
+기한 추가·납부 표시는 MCP 도구로 열지 않는다. 사용자가 "사진과 같아요"를 누른 뒤에만
+앱이 add_deadline을 직접 부른다(R2). 가구는 Claude가 고르지 못하게 환경변수
+CHAENGGIM_HOUSEHOLD로 정한다(R4).
+
+모든 결과는 사람이 읽는 한국어 문자열로 돌려준다. JSON으로 돌려주면 "원"이 \\uc6d0으로
+바뀌어 guards의 숫자 검사가 도구 결과 숫자를 알아보지 못한다.
+
+가산금 근거 (law.go.kr 원문 확인, 2026-12-12)
+- 과태료: 질서위반행위규제법 제24조. 기한 경과 시 3%, 이후 1개월마다 1.2%(최대 60개월) → 최대 75%.
+- 지방세(고지분): 지방세기본법 제55조①3·4호·④, 시행령 제34조②. 기한 경과 시 3%,
+  이후 1개월마다 0.66%(최대 60개월, 1개월 미만은 없음) → 최대 42.6%.
+  고지서별·세목별 세액 45만원 미만이면 월 가산 없음.
+- 건강보험료: 국민건강보험법 제80조①1호·②1호. 30일까지 하루 1/1500(최대 2%),
+  30일 후 하루 1/6000 추가, 합계 최대 5%.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import re
+import secrets
+import sqlite3
+from pathlib import Path
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+DOC_TYPES = {"fine": "과태료", "local_tax": "지방세", "health_insurance": "건강보험료"}
+LAW = {
+    "fine": "질서위반행위규제법 제24조",
+    "local_tax": "지방세기본법 제55조, 같은 법 시행령 제34조",
+    "health_insurance": "국민건강보험법 제80조",
+}
+LOCAL_TAX_MONTHLY_MIN = 450_000
+DEFAULT_DB = Path(__file__).resolve().parent / "data" / "chaenggim.db"
+_TOKEN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+# --- 가산금 계산 -------------------------------------------------------------
+
+def add_months(d: dt.date, n: int) -> dt.date:
+    """n개월 뒤 같은 날. 그 달에 그 날이 없으면 말일."""
+    y, m = divmod(d.month - 1 + n, 12)
+    year, month = d.year + y, m + 1
+    last = (dt.date(year + month // 12, month % 12 + 1, 1) - dt.timedelta(days=1)).day
+    return dt.date(year, month, min(d.day, last))
+
+
+def months_elapsed(due: dt.date, pay: dt.date) -> int:
+    """납부기한 다음 날부터 꽉 찬 개월 수(1개월 미만은 버림)."""
+    k = 0
+    while k < 600 and add_months(due, k + 1) <= pay:
+        k += 1
+    return k
+
+
+def penalty_added(doc_type: str, amount: int, due: dt.date, pay: dt.date) -> int:
+    """pay 날 낼 때 원금에 더해지는 금액(원 미만 버림)."""
+    if doc_type not in DOC_TYPES:
+        raise ValueError(f"알 수 없는 종류: {doc_type}")
+    if amount < 0:
+        raise ValueError("금액은 0 이상이어야 합니다")
+    if pay <= due:
+        return 0
+    if doc_type == "fine":
+        months = min(months_elapsed(due, pay), 60)
+        return amount * 3 // 100 + amount * 12 * months // 1000
+    if doc_type == "local_tax":
+        base = amount * 3 // 100
+        if amount < LOCAL_TAX_MONTHLY_MIN:
+            return base
+        months = min(months_elapsed(due, pay), 60)
+        return base + amount * 66 * months // 10000
+    days = (pay - due).days  # health_insurance
+    first = min(amount * min(days, 30) // 1500, amount * 20 // 1000)
+    extra = amount * max(days - 30, 0) // 6000
+    return min(first + extra, amount * 50 // 1000)
+
+
+def won(n: int) -> str:
+    return f"{n:,}원"
+
+
+def estimate_text(doc_type: str, amount: int, due_date: str, pay_date: str | None = None) -> str:
+    due = dt.date.fromisoformat(due_date)
+    points = [("기한 안에 내면", due), ("기한 다음 날", due + dt.timedelta(days=1)),
+              ("1개월 지나면", add_months(due, 1)), ("3개월 지나면", add_months(due, 3)),
+              ("1년 지나면", add_months(due, 12))]
+    if pay_date:
+        points.append((f"{pay_date}에 내면", dt.date.fromisoformat(pay_date)))
+    lines = [f"[{DOC_TYPES[doc_type]} {won(amount)}, 납부기한 {due.isoformat()}, 근거 {LAW[doc_type]}]"]
+    for label, day in points:
+        add = penalty_added(doc_type, amount, due, day)
+        lines.append(f"- {label}({day.isoformat()}): 약 {won(amount + add)} (더 붙는 돈 약 {won(add)})")
+    if doc_type == "fine":
+        cut = amount * 20 // 100
+        lines.append(f"- 사전통지서라면 의견제출 기한 안에 자진 납부 시 20% 감경: 약 {won(amount - cut)} "
+                     f"(줄어드는 돈 약 {won(cut)})")
+        half = amount * 50 // 100
+        lines.append(f"- 기초생활수급자·한부모 보호대상자·중증 장애인·국가유공자 상이 1~3급·미성년자가 의견제출 때 "
+                     f"증빙을 내면 최대 50% 감경(체납 중이면 제외): 약 {won(amount - half)} (줄어드는 돈 약 {won(half)})")
+    if doc_type == "local_tax" and amount < LOCAL_TAX_MONTHLY_MIN:
+        lines.append("- 세액 45만원 미만이라 매달 붙는 가산세는 없습니다(고지서별·세목별 기준).")
+    if doc_type == "local_tax":
+        lines.append("- 45만원 기준은 세목별입니다. 여러 세목(예: 재산세+지방교육세) 합계로 계산했다면 실제보다 조금 클 수 있습니다.")
+    lines.append("※ 법령 계산식으로 낸 추정치입니다. 실제 금액은 고지한 기관에 확인하세요.")
+    return "\n".join(lines)
+
+
+# --- 기한 DB (가구별) --------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS households (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deadlines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  household_id TEXT NOT NULL REFERENCES households(id),
+  doc_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  amount INTEGER NOT NULL CHECK (amount >= 0),
+  due_date TEXT NOT NULL,
+  phone TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'paid', 'overdue')),
+  created_at TEXT NOT NULL,
+  paid_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_deadlines_hh ON deadlines(household_id, due_date);
+"""
+
+
+def connect(path: str | Path | None = None) -> sqlite3.Connection:
+    path = Path(path or os.environ.get("CHAENGGIM_DB") or DEFAULT_DB)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def create_household(conn) -> str:
+    token = secrets.token_urlsafe(16)
+    with conn:
+        conn.execute("INSERT INTO households(id, created_at) VALUES (?, ?)", (token, _now()))
+    return token
+
+
+def household_exists(conn, token: str | None) -> bool:
+    if not token or not _TOKEN.match(token):
+        return False
+    return conn.execute("SELECT 1 FROM households WHERE id = ?", (token,)).fetchone() is not None
+
+
+def add_deadline(conn, household_id: str, doc_type: str, title: str, amount: int,
+                 due_date: str, phone: str | None = None) -> int:
+    if not household_exists(conn, household_id):
+        raise ValueError("없는 가구입니다")
+    if doc_type not in DOC_TYPES and doc_type != "other":
+        raise ValueError(f"알 수 없는 종류: {doc_type}")
+    dt.date.fromisoformat(due_date)
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO deadlines(household_id, doc_type, title, amount, due_date, phone, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (household_id, doc_type, title, int(amount), due_date, phone, _now()))
+    return cur.lastrowid
+
+
+def alert_level(days_left: int, status: str) -> str | None:
+    if status == "paid":
+        return None
+    if days_left < 0:
+        return "overdue"
+    if days_left == 0:
+        return "today"
+    for limit in (1, 3, 7):
+        if days_left <= limit:
+            return f"D-{limit}"
+    return None
+
+
+def list_deadlines(conn, household_id: str, today: dt.date | None = None) -> list[dict]:
+    today = today or dt.date.today()
+    rows = conn.execute(
+        "SELECT * FROM deadlines WHERE household_id = ? ORDER BY status = 'paid', due_date, id",
+        (household_id,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["days_left"] = (dt.date.fromisoformat(r["due_date"]) - today).days
+        d["alert"] = alert_level(d["days_left"], r["status"])
+        out.append(d)
+    return out
+
+
+def mark_paid(conn, household_id: str, deadline_id: int) -> bool:
+    """이 가구의 항목일 때만 납부 표시. 다른 가구 id면 False."""
+    with conn:
+        cur = conn.execute(
+            "UPDATE deadlines SET status = 'paid', paid_at = ? WHERE id = ? AND household_id = ?",
+            (_now(), deadline_id, household_id))
+    return cur.rowcount == 1
+
+
+def refresh_overdue(conn, today: dt.date | None = None) -> int:
+    """매일 cron: 기한이 지난 미납 항목을 overdue로. 바뀐 개수를 돌려준다."""
+    today = today or dt.date.today()
+    with conn:
+        cur = conn.execute("UPDATE deadlines SET status = 'overdue' WHERE status = 'open' AND due_date < ?",
+                           (today.isoformat(),))
+    return cur.rowcount
+
+
+# --- MCP 도구 ----------------------------------------------------------------
+
+mcp = MCPServer("notice")
+READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+
+
+@mcp.tool(title="법령·감경 안내 검색", annotations=READ_ONLY)
+def retrieve(query: str, top_k: int = 4) -> str:
+    """고지서 관련 법령 조문과 감경·분할납부 안내를 Knowledge Base에서 찾는다.
+    답을 만들지 않고 근거 문단과 출처만 돌려준다. top_k는 1~8."""
+    if not 1 <= top_k <= 8:
+        raise ToolError("top_k는 1~8 사이여야 합니다.")
+    kb_id = os.environ.get("CHAENGGIM_KB_ID")
+    if not kb_id:  # 개발·테스트용: 같은 문서로 만든 로컬 Titan 색인(kb.py)
+        import kb
+
+        try:
+            hits = kb.search(query, top_k)
+        except FileNotFoundError as e:
+            raise ToolError("Knowledge Base가 설정되지 않았습니다.") from e
+        return "\n\n".join(f"[출처: {h['doc']} / {h['section']}]\n{h['text']}" for h in hits)
+    import boto3
+    from botocore.exceptions import ClientError
+
+    try:
+        resp = boto3.client("bedrock-agent-runtime", region_name=os.environ.get("AWS_REGION", "us-east-1")
+                            ).retrieve(knowledgeBaseId=kb_id, retrievalQuery={"text": query},
+                                       retrievalConfiguration={"vectorSearchConfiguration": {"numberOfResults": top_k}})
+    except ClientError as e:
+        raise ToolError(f"검색 실패: {e.response['Error']['Code']}") from e
+    parts = []
+    for r in resp["retrievalResults"]:
+        src = r.get("location", {}).get("s3Location", {}).get("uri", "").rsplit("/", 1)[-1]
+        parts.append(f"[출처: {src}]\n{r['content']['text']}")
+    return "\n\n".join(parts) or "관련 문단을 찾지 못했습니다."
+
+
+@mcp.tool(title="늦게 내면 얼마인지 계산", annotations=READ_ONLY)
+def estimate_penalty(doc_type: str, amount: int, due_date: str, pay_date: str | None = None) -> str:
+    """고지서 원금과 납부기한으로 늦게 낼 때 금액을 법령 계산식으로 계산한다.
+    doc_type: fine(과태료) | local_tax(지방세) | health_insurance(건강보험료).
+    amount: 원 단위 정수. due_date, pay_date: YYYY-MM-DD. 차액도 함께 돌려주니 직접 계산하지 말 것."""
+    if doc_type not in DOC_TYPES:
+        raise ToolError("doc_type은 fine, local_tax, health_insurance 중 하나입니다. 다른 문서는 계산하지 않습니다.")
+    if not 0 < amount <= 10_000_000_000:
+        raise ToolError("금액이 올바르지 않습니다.")
+    try:
+        return estimate_text(doc_type, amount, due_date, pay_date)
+    except ValueError as e:
+        raise ToolError(f"날짜 형식이 올바르지 않습니다: {e}") from e
+
+
+@mcp.tool(title="우리 집 기한 목록", annotations=READ_ONLY)
+def list_household_deadlines() -> str:
+    """이 가구에 저장된 고지서 기한 목록(남은 날, 상태)을 돌려준다."""
+    hh = os.environ.get("CHAENGGIM_HOUSEHOLD")
+    conn = connect()
+    if not household_exists(conn, hh):
+        raise ToolError("가구 정보가 없습니다.")
+    rows = list_deadlines(conn, hh)
+    if not rows:
+        return "저장된 기한이 없습니다."
+    status = {"open": "안 냄", "paid": "냄", "overdue": "기한 지남"}
+    return "\n".join(f"- {r['title']} {won(r['amount'])}, 기한 {r['due_date']} "
+                     f"({'D' + format(-r['days_left'], '+d') if r['days_left'] else '오늘'}), {status[r['status']]}"
+                     for r in rows)
+
+
+if __name__ == "__main__":
+    mcp.run()

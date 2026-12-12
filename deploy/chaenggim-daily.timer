@@ -1,0 +1,9 @@
+[Unit]
+Description=chaenggim daily overdue refresh at 00:10 KST
+
+[Timer]
+OnCalendar=*-*-* 00:10:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target

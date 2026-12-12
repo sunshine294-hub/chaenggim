@@ -1,0 +1,155 @@
+"""guards.py 테스트.
+
+Value: protects=지어낸 숫자·개인정보·허용 밖 도구가 사용자에게 닿지 않게 하는 훅;
+fails_when=Stop 훅이 통과/차단/포기를 잘못 판단하거나, 가림 규칙이 전화번호를 가리거나 계좌를 놓칠 때.
+"""
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from guards import GuardState, has_unmasked_rrn, make_hooks, mask_pii, tool_allowed
+
+SOURCE = "과태료 금액 40,000원\n의견제출 기한 2026. 12. 30.\n문의 02-123-4567"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def stop_with(state, answer, active=False):
+    hooks = make_hooks(state)
+    return run(hooks["Stop"]({"stop_hook_active": active, "last_assistant_message": answer}, None, None))
+
+
+# --- Stop: 숫자 충실성 -------------------------------------------------------
+
+def test_faithful_answer_passes():
+    st = GuardState(sources=[SOURCE])
+    assert stop_with(st, "4만 원을 12월 30일까지 내세요. 문의 02-123-4567") == {}
+    assert st.blocks == 0 and not st.gave_up
+
+
+def test_format_only_difference_passes():
+    st = GuardState(sources=[SOURCE])
+    assert stop_with(st, "금액 40000원, 기한 2026년 12월 30일, 전화 (02) 123-4567") == {}
+
+
+def test_fabricated_date_is_blocked_with_reason():
+    st = GuardState(sources=[SOURCE])
+    out = stop_with(st, "12월 31일까지 내세요.")
+    assert out["decision"] == "block" and "2026-12-31" in out["reason"]
+    assert st.blocks == 1
+
+
+def test_tool_result_numbers_become_allowed():
+    st = GuardState(sources=[SOURCE])
+    hooks = make_hooks(st)
+    run(hooks["PostToolUse"]({
+        "tool_name": "mcp__notice__estimate_penalty",
+        "tool_response": [{"type": "text", "text": "{\"after_1_month\": \"41,680원\"}"}],
+    }, None, None))
+    assert stop_with(st, "한 달 늦으면 약 41,680원이 돼요.") == {}
+
+
+def test_non_notice_tool_result_is_not_a_source():
+    st = GuardState(sources=[SOURCE])
+    run(make_hooks(st)["PostToolUse"]({"tool_name": "ToolSearch", "tool_response": "41,680원"}, None, None))
+    assert stop_with(st, "약 41,680원")["decision"] == "block"
+
+
+def test_gives_up_after_two_blocks():
+    st = GuardState(sources=[SOURCE])
+    bad = "12월 31일까지 내세요."
+    assert stop_with(st, bad)["decision"] == "block"
+    assert stop_with(st, bad, active=True)["decision"] == "block"
+    assert stop_with(st, bad, active=True) == {}  # 세 번째에는 막지 않고 포기
+    assert st.gave_up and st.blocks == 2
+
+
+def test_falls_back_to_state_last_text():
+    st = GuardState(sources=[SOURCE], last_text="12월 31일까지")
+    out = run(make_hooks(st)["Stop"]({"stop_hook_active": False}, None, None))
+    assert out["decision"] == "block"
+
+
+def test_unmasked_rrn_in_answer_is_blocked():
+    st = GuardState(sources=[SOURCE + "\n주민등록번호 800101-1234567"])
+    out = stop_with(st, "주민번호 800101-1234567 확인")
+    assert out["decision"] == "block" and "주민등록번호" in out["reason"]
+
+
+# --- 개인정보 가림 ----------------------------------------------------------
+
+@pytest.mark.parametrize("text,expected", [
+    ("주민등록번호 800101-1234567", "주민등록번호 800101-*******"),
+    ("8001011234567", "800101-*******"),
+    ("800101-1******", "800101-*******"),
+    ("가상은행 000-0000-0000-00", "가상은행 ***-****-**00-00"),
+    ("110-123-456789", "***-***-**6789"),
+    ("카드 1234-5678-9012-3456", "카드 ****-****-****-3456"),
+])
+def test_mask_pii(text, expected):
+    assert mask_pii(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "문의 02-123-4567",
+    "010-1234-5678",
+    "1588-1234",
+    "기한 2026-12-30",
+    "과태료 40,000원",
+    "차량번호 12가3456",
+])
+def test_mask_pii_leaves_non_pii(text):
+    assert mask_pii(text) == text
+
+
+def test_masked_rrn_is_not_flagged():
+    assert not has_unmasked_rrn("800101-1******")
+    assert not has_unmasked_rrn(mask_pii("800101-1234567"))
+    assert has_unmasked_rrn("800101-1234567")
+
+
+# --- 도구 제한 --------------------------------------------------------------
+
+@pytest.mark.parametrize("name,ok", [
+    ("mcp__notice__retrieve", True),
+    ("mcp__notice__estimate_penalty", True),
+    ("ToolSearch", True),
+    ("Bash", False),
+    ("Read", False),
+    ("WebFetch", False),
+    ("mcp__other__anything", False),
+    ("", False),
+])
+def test_tool_allowed(name, ok):
+    assert tool_allowed(name) is ok
+
+
+def test_pre_tool_use_hook_denies_bash():
+    st = GuardState()
+    out = run(make_hooks(st)["PreToolUse"]({"tool_name": "Bash"}, None, None))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert st.log == ["deny:Bash"]
+
+
+def test_pre_tool_use_hook_allows_notice_tool():
+    assert run(make_hooks(GuardState())["PreToolUse"]({"tool_name": "mcp__notice__retrieve"}, None, None)) == {}
+
+
+@pytest.mark.parametrize("stdin,code", [
+    (json.dumps({"tool_name": "mcp__notice__retrieve"}), 0),
+    (json.dumps({"tool_name": "Bash"}), 2),
+    ("not json", 2),  # fail-closed
+])
+def test_command_hook_mode(stdin, code):
+    r = subprocess.run([sys.executable, str(ROOT / "guards.py"), "pre-tool-use"], input=stdin,
+                       capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+    assert r.returncode == code
+    if code == 2:
+        assert "guards:" in r.stderr

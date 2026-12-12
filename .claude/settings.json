@@ -1,0 +1,32 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/protect-shared-aws.py\"" }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "mcp__notice__retrieve",
+      "mcp__notice__estimate_penalty",
+      "mcp__notice__list_household_deadlines"
+    ],
+    "deny": [
+      "Bash(aws s3 rm:*)",
+      "Bash(aws s3 rb:*)",
+      "Bash(aws s3api delete-object:*)",
+      "Bash(aws s3api delete-objects:*)",
+      "Bash(aws s3api delete-bucket:*)",
+      "Bash(aws s3vectors delete-index:*)",
+      "Bash(aws s3vectors delete-vectors:*)",
+      "Bash(aws s3vectors delete-vector-bucket:*)",
+      "Bash(aws bedrock-agent delete-knowledge-base:*)",
+      "Bash(aws bedrock-agent delete-data-source:*)",
+      "Read(./data/**)"
+    ]
+  }
+}

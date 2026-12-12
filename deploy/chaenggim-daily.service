@@ -1,0 +1,9 @@
+[Unit]
+Description=chaenggim daily overdue refresh
+
+[Service]
+Type=oneshot
+User=ec2-user
+WorkingDirectory=/home/ec2-user/chaenggim
+Environment=TZ=Asia/Seoul
+ExecStart=/home/ec2-user/chaenggim/.venv/bin/python jobs/daily.py

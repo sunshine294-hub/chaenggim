@@ -1,0 +1,20 @@
+[Unit]
+Description=chaenggim Streamlit app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user/chaenggim
+Environment=HOME=/home/ec2-user
+Environment=PATH=/home/ec2-user/chaenggim/.venv/bin:/home/ec2-user/.local/bin:/usr/local/bin:/usr/bin
+Environment=CLAUDE_CODE_USE_BEDROCK=1
+Environment=AWS_REGION=us-east-1
+Environment=TZ=Asia/Seoul
+Environment=CHAENGGIM_KB_ID=5QJRCVRV2C
+ExecStart=/home/ec2-user/chaenggim/.venv/bin/streamlit run app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

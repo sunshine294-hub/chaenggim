@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "notice": {
+      "type": "stdio",
+      "command": ".venv/bin/python",
+      "args": ["notice_server.py"],
+      "env": {
+        "AWS_REGION": "us-east-1",
+        "CHAENGGIM_KB_ID": "5QJRCVRV2C"
+      }
+    }
+  }
+}
