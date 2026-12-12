@@ -111,3 +111,28 @@ def test_fine_text_warns_paying_reduced_amount_ends_objection():
     assert "이의제기를 할 수 없음" in text and "시행령 제3조①5의2호" in text
     assert "행정청 재량" in text and "함께 받을 수 있음" in text  # 50%는 범위 감경, 20%와 중복 가능
     assert "이의제기" not in estimate_text("local_tax", 253500, "2026-12-31")
+
+
+def test_electricity_late_fee_two_months_max_3_percent():
+    """한전 전기공급약관 제75조: 미납요금 × 1.5% × (연체일수/월력일수), 처음 1개월 + 다음 1개월."""
+    due = dt.date(2026, 12, 25)  # 12월 = 31일, 다음 달 1월 = 31일
+    assert penalty_added("electricity", 48620, due, due) == 0
+    assert penalty_added("electricity", 48620, due, dt.date(2026, 12, 26)) == 48620 * 15 * 1 // (1000 * 31)
+    assert penalty_added("electricity", 100000, due, due + dt.timedelta(days=31)) == 1500
+    assert penalty_added("electricity", 100000, due, due + dt.timedelta(days=62)) == 3000
+    assert penalty_added("electricity", 100000, due, due + dt.timedelta(days=400)) == 3000  # 두 달 뒤엔 더 안 붙음
+
+
+def test_gas_late_fee_excludes_vat_and_stops_after_two():
+    """경기도 도시가스 공급규정 제9조②: 부가세 제외 원금 × 2% × (체납일수/납기일이 속한 달의 일수), 연 2회."""
+    due = dt.date(2026, 12, 31)
+    base = 110000 * 10 // 11  # 100,000
+    assert penalty_added("gas", 110000, due, due + dt.timedelta(days=31)) == base * 2 // 100
+    assert penalty_added("gas", 110000, due, due + dt.timedelta(days=500)) == base * 4 // 100
+
+
+def test_utility_texts_cite_rules():
+    e = estimate_text("electricity", 48620, "2026-12-25")
+    assert "약관 제75조" in e and "최대 3%" in e
+    g = estimate_text("gas", 67749, "2026-12-31")
+    assert "연 2회" in g and "지역 공급규정마다 다를 수 있어" in g

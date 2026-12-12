@@ -22,6 +22,7 @@ CHAENGGIM_HOUSEHOLD로 정한다(R4).
 """
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import os
 import re
@@ -33,11 +34,14 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-DOC_TYPES = {"fine": "과태료", "local_tax": "지방세", "health_insurance": "건강보험료"}
+DOC_TYPES = {"fine": "과태료", "local_tax": "지방세", "health_insurance": "건강보험료",
+             "electricity": "전기요금", "gas": "도시가스요금"}
 LAW = {
     "fine": "질서위반행위규제법 제24조",
     "local_tax": "지방세기본법 제55조, 같은 법 시행령 제34조",
     "health_insurance": "국민건강보험법 제80조",
+    "electricity": "한전 전기공급약관 제75조",
+    "gas": "도시가스 공급규정(경기도 공급규정 제9조② 기준, 지역마다 다를 수 있음)",
 }
 LOCAL_TAX_MONTHLY_MIN = 450_000
 DEFAULT_DB = Path(__file__).resolve().parent / "data" / "chaenggim.db"
@@ -79,10 +83,34 @@ def penalty_added(doc_type: str, amount: int, due: dt.date, pay: dt.date) -> int
             return base
         months = min(months_elapsed(due, pay), 60)
         return base + amount * 66 * months // 10000
+    if doc_type in ("electricity", "gas"):
+        return _utility_late_fee(doc_type, amount, due, pay)
     days = (pay - due).days  # health_insurance
     first = min(amount * min(days, 30) // 1500, amount * 20 // 1000)
     extra = amount * max(days - 30, 0) // 6000
     return min(first + extra, amount * 50 // 1000)
+
+
+def _month_days(d: dt.date) -> int:
+    return calendar.monthrange(d.year, d.month)[1]
+
+
+def _utility_late_fee(doc_type: str, amount: int, due: dt.date, pay: dt.date) -> int:
+    """연체 두 달까지만, 하루 단위로 나눠 붙는다.
+    전기(약관 제75조): 미납요금 × 1.5% × (연체일수/월력일수), 처음 1개월 + 다음 1개월 → 최대 3%.
+    도시가스(경기도 공급규정 제9조②): 미납원금(부가세 제외) × 2% × (체납일수/납기일이 속한 달의 일수), 연 2회까지 → 최대 약 4%.
+    고지서 금액에는 부가세가 들어 있으므로 도시가스는 금액 × 10/11을 원금으로 본다(추정)."""
+    days = (pay - due).days
+    m1 = _month_days(due)
+    if doc_type == "electricity":
+        base, num, den = amount, 15, 1000
+        m2 = _month_days(add_months(due.replace(day=1), 1))
+    else:
+        base, num, den = amount * 10 // 11, 2, 100
+        m2 = m1
+    first = base * num * min(days, m1) // (den * m1)
+    second = base * num * min(max(days - m1, 0), m2) // (den * m2)
+    return first + second
 
 
 def won(n: int) -> str:
@@ -108,6 +136,12 @@ def estimate_text(doc_type: str, amount: int, due_date: str, pay_date: str | Non
         half = amount * 50 // 100
         lines.append(f"- 기초생활수급자·한부모 보호대상자·중증 장애인·국가유공자 상이 1~3급·미성년자가 의견제출 때 "
                      f"증빙을 내면 50% 범위에서 감경 가능(행정청 재량, 체납 중이면 제외, 자진납부 감경과 함께 받을 수 있음): 약 {won(amount - half)} (줄어드는 돈 약 {won(half)})")
+    if doc_type == "electricity":
+        lines.append("- 연체료는 납기 다음 날부터 하루 단위로 붙고, 처음 1개월과 다음 1개월(합계 최대 3%)까지만 붙습니다. "
+                     "다음 달 요금에 더해 청구될 수 있습니다(약관 제75조). 주택용은 분할납부를 신청할 수 있습니다(약관 제74조⑤).")
+    if doc_type == "gas":
+        lines.append("- 가산금은 부가세를 뺀 미납 원금에 월 2%를 하루 단위로 나눠 연 2회까지 붙습니다(최대 약 4%). "
+                     "부가세는 고지 금액의 11분의 1로 추정했습니다. 지역 공급규정마다 다를 수 있어 도시가스사에 확인하세요.")
     if doc_type == "local_tax" and amount < LOCAL_TAX_MONTHLY_MIN:
         lines.append("- 세액 45만원 미만이라 매달 붙는 가산세는 없습니다(고지서별·세목별 기준).")
     if doc_type == "local_tax":
@@ -266,16 +300,31 @@ def retrieve(query: str, top_k: int = 4) -> str:
 @mcp.tool(title="늦게 내면 얼마인지 계산", annotations=READ_ONLY)
 def estimate_penalty(doc_type: str, amount: int, due_date: str, pay_date: str | None = None) -> str:
     """고지서 원금과 납부기한으로 늦게 낼 때 금액을 법령 계산식으로 계산한다.
-    doc_type: fine(과태료) | local_tax(지방세) | health_insurance(건강보험료).
+    doc_type: fine(과태료) | local_tax(지방세) | health_insurance(건강보험료) | electricity(전기요금) | gas(도시가스요금).
     amount: 원 단위 정수. due_date, pay_date: YYYY-MM-DD. 차액도 함께 돌려주니 직접 계산하지 말 것."""
     if doc_type not in DOC_TYPES:
-        raise ToolError("doc_type은 fine, local_tax, health_insurance 중 하나입니다. 다른 문서는 계산하지 않습니다.")
+        raise ToolError("doc_type은 fine, local_tax, health_insurance, electricity, gas 중 하나입니다. 다른 문서는 계산하지 않습니다.")
     if not 0 < amount <= 10_000_000_000:
         raise ToolError("금액이 올바르지 않습니다.")
     try:
         return estimate_text(doc_type, amount, due_date, pay_date)
     except ValueError as e:
         raise ToolError(f"날짜 형식이 올바르지 않습니다: {e}") from e
+
+
+@mcp.tool(title="가족 상황으로 감면·감경 판별", annotations=READ_ONLY)
+def check_reductions(doc_type: str, conditions: list[str], amount: int | None = None) -> str:
+    """가족 상황(conditions)으로 이 고지서에서 받을 수 있는 감면·감경·분할납부를 조문 근거와 함께 돌려준다.
+    doc_type: fine | local_tax | health_insurance | electricity | gas.
+    conditions: reductions.CONDITIONS의 키 목록(예: ["livelihood", "three_kids"]). 금액은 이 결과에 있는 숫자만 쓸 것."""
+    from reductions import CONDITIONS, check_text
+
+    if doc_type not in DOC_TYPES:
+        raise ToolError("지원하지 않는 고지서 종류입니다.")
+    unknown = [c for c in conditions if c not in CONDITIONS]
+    if unknown:
+        raise ToolError(f"알 수 없는 조건: {unknown}. 가능한 조건: {list(CONDITIONS)}")
+    return check_text(doc_type, conditions, amount)
 
 
 @mcp.tool(title="우리 집 기한 목록", annotations=READ_ONLY)

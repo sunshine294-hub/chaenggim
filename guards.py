@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from canon import _PHONE, unsupported
@@ -63,13 +64,18 @@ class GuardState:
     blocks: int = 0
     gave_up: bool = False
     log: list[str] = field(default_factory=list)
+    attempts: list[tuple[str, str | None]] = field(default_factory=list)  # (검사한 답, 막은 이유 또는 None)
+    # 답에서 사용자에게 실제로 보일 부분만 고르는 함수. 앱은 4개 항목 줄만 보여 주므로
+    # "그 숫자는 쓰지 않겠습니다" 같은 앞뒤 설명문의 숫자 때문에 해설 전체를 버리지 않게 한다.
+    view: Callable[[str], str] | None = None
 
 
 def check_answer(answer: str, state: GuardState) -> str | None:
     """막을 이유를 돌려준다. 통과면 None."""
     if has_unmasked_rrn(answer):
         return "답에 주민등록번호가 들어 있습니다. 개인정보는 쓰지 마세요."
-    bad = unsupported(answer, state.sources)
+    shown = state.view(answer) if state.view else answer
+    bad = unsupported(shown, state.sources)
     if bad:
         return ("고지서 원문과 도구 결과에 없는 숫자가 있습니다: " + ", ".join(bad)
                 + ". 원문에 있는 숫자만 쓰고, 모르면 '고지서에서 확인하세요'라고 쓰세요.")
@@ -107,6 +113,7 @@ def make_hooks(state: GuardState) -> dict:
     async def stop(input_data, tool_use_id, context):
         answer = input_data.get("last_assistant_message") or state.last_text
         reason = check_answer(answer, state)
+        state.attempts.append((answer, reason))
         state.log.append(f"stop:blocks={state.blocks} reason={reason!r}")
         if reason is None:
             return {}

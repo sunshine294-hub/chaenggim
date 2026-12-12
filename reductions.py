@@ -1,0 +1,234 @@
+"""가족 상황으로 받을 수 있는 감면·감경·분할납부를 판별한다 (규칙 표, 모델 없음).
+
+모든 규칙은 원문을 확인한 조문에서 왔다(2026-12-12 확인):
+- 과태료: 질서위반행위규제법 제18조·제24조의3, 시행령 제2조의2·제3조①5의2호·제5조 (law.go.kr)
+- 지방세: 지방세징수법 제25조·제25조의2 (law.go.kr)
+- 건강보험료: 국민건강보험법 제82조 (law.go.kr)
+- 전기요금: 한전 전기공급약관 제67조⑥, 공급약관 세칙 전기요금 감액기준 (cyber.kepco.co.kr)
+- 도시가스: 경기도 도시가스 공급규정 제21조⑥(산업부 「사회적 배려대상자에 대한 도시가스요금 경감지침」),
+  부산도시가스 요금경감제도 안내(대상·신청 방법)
+판별은 "해당할 수 있다"까지다. 실제 적용은 신청과 기관 확인이 필요하다.
+"""
+from __future__ import annotations
+
+# 화면에 보이는 질문(체크박스). 키는 규칙에서 쓴다.
+CONDITIONS: dict[str, str] = {
+    "livelihood": "기초생활수급자 (생계·의료급여)",
+    "housing_edu": "기초생활수급자 (주거·교육급여만)",
+    "near_poor": "차상위계층 (의료급여·한부모·자활 등 차상위 확인)",
+    "single_parent": "한부모가족 보호대상자",
+    "disabled_severe": "장애의 정도가 심한 장애인",
+    "disabled": "장애인 (심하지 않은 장애)",
+    "merit": "국가유공자 상이 1~3급",
+    "merit518": "5·18 민주유공자 상이 1~3급",
+    "independence": "독립유공자 (또는 권리를 이어받은 유족 1명)",
+    "minor": "고지서를 받은 사람이 미성년자",
+    "three_kids": "자녀 3명 이상",
+    "big_family": "가구원 5명 이상",
+    "newborn": "3살이 안 된 아기가 있음",
+    "life_support": "산소발생기·인공호흡기 등 생명유지장치를 씀",
+    "sole_earner": "나 말고 가족을 부양할 사람이 없음",
+    "unemployed": "실업급여를 받는 중",
+    "rehab": "개인회생 절차 중",
+    "treatment_1m": "본인이나 함께 사는 가족이 1개월 이상 치료가 필요함",
+    "treatment_6m": "본인이나 함께 사는 가족이 6개월 이상 치료가 필요하거나 상중임",
+    "disaster": "화재·풍수해·도난 등 재난 피해를 입음",
+    "fine_arrears": "다른 과태료를 체납하고 있음",
+    "health_arrears_3": "건강보험료를 3번 이상 밀림",
+}
+
+# 조건끼리의 포함 관계: 생계·의료급여 수급자는 수급자이기도 하다 등
+_IMPLIES = {"livelihood": {"recipient"}, "housing_edu": {"recipient"},
+            "disabled_severe": {"disabled"}, "treatment_6m": {"treatment_1m"}}
+
+
+def _expand(conds: set[str]) -> set[str]:
+    out = set(conds)
+    for c in conds:
+        out |= _IMPLIES.get(c, set())
+    return out
+
+
+def _won(n: int) -> str:
+    return f"{n:,}원"
+
+
+def _fine(c: set[str], amount: int | None) -> list[dict]:
+    out = [{
+        "name": "자진납부 감경 (최대 20%)",
+        "applies": True,
+        "why": "사전통지서의 의견제출 기한 안에 스스로 내면 누구나",
+        "how": "의견제출 기한 안에 감경된 금액을 납부. 감경액을 내면 절차가 끝나 의견제출·이의제기를 할 수 없음",
+        "law": "질서위반행위규제법 제18조, 시행령 제5조·제3조①5의2호",
+        "amount": f"약 {_won(amount - amount * 20 // 100)}" if amount else None,
+    }]
+    half = {"recipient", "single_parent", "disabled_severe", "merit", "minor"} & c
+    if half:
+        blocked = "fine_arrears" in c
+        out.append({
+            "name": "사회적 약자 감경 (50% 범위)",
+            "applies": not blocked,
+            "why": ("다른 과태료를 체납 중이면 받을 수 없음" if blocked else
+                    "해당: " + ", ".join(CONDITIONS.get(k, "기초생활수급자") for k in sorted(half))),
+            "how": "의견제출 기한 안에 의견제출서와 증빙(수급자증명서 등)을 냄. 행정청 재량이며 자진납부 감경과 함께 받을 수 있음",
+            "law": "질서위반행위규제법 시행령 제2조의2",
+            "amount": f"최대 {_won(amount * 50 // 100)} 줄어듦" if amount and not blocked else None,
+        })
+    split = {"recipient", "near_poor", "single_parent", "disabled", "sole_earner", "disaster",
+             "treatment_1m", "rehab", "unemployed"} & c
+    if split:
+        out.append({
+            "name": "분할납부·납부 연기 (징수유예)",
+            "applies": True,
+            "why": "해당: " + ", ".join(CONDITIONS.get(k, "기초생활수급자") for k in sorted(split)),
+            "how": "신청서와 사유 증명서류를 고지한 기관에 냄. 9개월 이내(1회 3개월 연장), 유예 기간에는 가산금 없음",
+            "law": "질서위반행위규제법 제24조의3, 시행령 제7조의2·제7조의3",
+            "amount": None,
+        })
+    return out
+
+
+def _local_tax(c: set[str], amount: int | None) -> list[dict]:
+    hit = {"disaster", "treatment_6m"} & c
+    if not hit:
+        return []
+    return [{
+        "name": "징수유예 (납부 연기·분할)",
+        "applies": True,
+        "why": "해당: " + ", ".join(CONDITIONS[k] for k in sorted(hit)),
+        "how": "시·군·구청 세무과에 신청. 납부기한 10일 전까지 신청했는데 10일 안에 답이 없으면 승인된 것으로 봄",
+        "law": "지방세징수법 제25조·제25조의2·제25조의3",
+        "amount": None,
+    }]
+
+
+def _health(c: set[str], amount: int | None) -> list[dict]:
+    if "health_arrears_3" not in c:
+        return []
+    return [{
+        "name": "체납 보험료 분할납부",
+        "applies": True,
+        "why": "건강보험료를 3번 이상 밀린 경우",
+        "how": "국민건강보험공단에 분할납부 신청",
+        "law": "국민건강보험법 제82조",
+        "amount": None,
+    }]
+
+
+# 전기: 세칙 전기요금 감액기준 표 (월 한도, 여름철 한도)
+_ELEC_WELFARE = [  # (조건, 이름, 월 한도, 여름철 한도, 약관 근거)
+    ({"disabled_severe"}, "장애인 복지할인", 16000, 20000, "제67조⑥2호 가목"),
+    ({"merit"}, "국가유공자 복지할인", 16000, 20000, "제67조⑥2호 나목"),
+    ({"merit518"}, "5·18 민주유공자 복지할인", 16000, 20000, "제67조⑥2호 다목"),
+    ({"independence"}, "독립유공자 복지할인", 16000, 20000, "제67조⑥2호 라목"),
+    ({"livelihood"}, "기초생활수급자(생계·의료) 복지할인", 16000, 20000, "제67조⑥2호 마목"),
+    ({"housing_edu"}, "기초생활수급자(주거·교육) 복지할인", 10000, 12000, "제67조⑥2호 마목"),
+    ({"near_poor", "single_parent"}, "차상위계층 복지할인", 8000, 10000, "제67조⑥2호 사목"),
+]
+_ELEC_FAMILY = [  # 30% 할인
+    ({"three_kids"}, "다자녀(3자녀 이상) 할인", 16000, "제67조⑥4호 가목"),
+    ({"big_family"}, "대가족(5인 이상) 할인", 16000, "제67조⑥4호 나목"),
+    ({"newborn"}, "출산가구(3살 미만 영아) 할인", 16000, "제67조⑥4호 라목"),
+    ({"life_support"}, "생명유지장치 사용 가구 할인", None, "제67조⑥4호 다목"),
+]
+
+
+def _electricity(c: set[str], amount: int | None) -> list[dict]:
+    out = []
+    welfare = [w for w in _ELEC_WELFARE if w[0] & c]
+    family = [f for f in _ELEC_FAMILY if f[0] & c]
+    for _, name, cap, summer, art in welfare:
+        est = f"이번 달 약 {_won(min(amount, cap))} 할인" if amount else None
+        out.append({"name": name, "applies": True, "why": "해당하는 가구",
+                    "how": "한전(국번 없이 123)·주민센터·한전ON에 신청. 신청한 달 요금부터 할인되고 자동 적용되지 않음",
+                    "law": f"한전 전기공급약관 {art}, 세칙 감액기준(월 {_won(cap)} 한도, 여름철 {_won(summer)})",
+                    "amount": est})
+    for _, name, cap, art in family:
+        if amount:
+            cut = amount * 30 // 100
+            est = f"이번 달 약 {_won(min(cut, cap) if cap else cut)} 할인"
+        else:
+            est = None
+        out.append({"name": name, "applies": True, "why": "해당하는 가구",
+                    "how": "한전(123)·한전ON에 신청. 신청한 달 요금부터 할인",
+                    "law": f"한전 전기공급약관 {art}, 세칙 감액기준(전기요금의 30%" + (f", 월 {_won(cap)} 한도)" if cap else ")"),
+                    "amount": est})
+    if len(out) > 1:
+        stack = [w for w in welfare if w[0] & {"livelihood", "housing_edu", "near_poor", "single_parent"}]
+        note = ("여러 할인에 해당해도 가장 큰 할인 하나만 적용됩니다"
+                + ("(다만 수급자·차상위 할인은 대가족·다자녀·출산·생명유지장치 할인과 함께 받을 수 있고, "
+                   "이때는 수급자·차상위 할인을 먼저 뺀 뒤 남은 요금에 30% 할인을 적용)" if stack and family else "")
+                + ".")
+        combined = None
+        if stack and family and amount:
+            w_cap = max(w[2] for w in stack)
+            w_cut = min(amount, w_cap)
+            rest = amount - w_cut
+            f_cut = max(min(rest * 30 // 100, f[2]) if f[2] else rest * 30 // 100 for f in family)
+            combined = f"함께 받으면 이번 달 약 {_won(w_cut + f_cut)} 할인 ({_won(w_cut)} 먼저, 남은 요금의 30% {_won(f_cut)})"
+        out.append({"name": "중복 적용 안내", "applies": None, "why": note, "how": "", "law": "한전 전기공급약관 제67조⑥",
+                    "amount": combined})
+    return out
+
+
+_GAS_KEYS = {"livelihood": "기초생활수급자", "housing_edu": "기초생활수급자", "near_poor": "차상위계층",
+             "single_parent": "차상위계층(한부모가족)", "disabled_severe": "장애의 정도가 심한 장애인",
+             "merit": "국가유공자 상이 1~3급", "merit518": "5·18 민주유공자 상이 1~3급",
+             "independence": "독립유공자", "three_kids": "다자녀(3자녀 이상) 가구"}
+
+
+def _gas(c: set[str], amount: int | None) -> list[dict]:
+    hit = sorted({_GAS_KEYS[k] for k in c if k in _GAS_KEYS})
+    if not hit:
+        return []
+    return [{
+        "name": "도시가스 요금 경감 (사회적 배려대상자)",
+        "applies": True,
+        "why": "해당: " + ", ".join(hit),
+        "how": ("주민센터에 신청(다자녀·국가유공자·독립유공자는 도시가스사 서비스센터에 우편·방문·팩스). "
+                "경감 폭은 겨울(12~3월)에 가장 크고 지역·해마다 달라 도시가스사에 확인. 이사하면 다시 신청"),
+        "law": "도시가스 공급규정(예: 경기도 제21조⑥), 산업부 「사회적 배려대상자에 대한 도시가스요금 경감지침」",
+        "amount": None,
+    }]
+
+
+_RULES = {"fine": _fine, "local_tax": _local_tax, "health_insurance": _health,
+          "electricity": _electricity, "gas": _gas}
+
+
+def check(doc_type: str, conditions: list[str] | set[str], amount: int | None = None) -> list[dict]:
+    """해당할 수 있는 제도 목록. 알 수 없는 조건 키는 무시한다."""
+    if doc_type not in _RULES:
+        return []
+    c = _expand({k for k in conditions if k in CONDITIONS})
+    return _RULES[doc_type](c, amount if amount and amount > 0 else None)
+
+
+def check_text(doc_type: str, conditions: list[str] | set[str], amount: int | None = None) -> str:
+    items = check(doc_type, conditions, amount)
+    if not items:
+        return "고른 상황으로는 이 고지서에서 받을 수 있는 감면·감경 제도를 찾지 못했어요. 기한 안에 내는 것이 가장 덜 내는 방법이에요."
+    lines = []
+    for it in items:
+        mark = "ℹ️" if it["applies"] is None else ("✅" if it["applies"] else "⛔")
+        lines.append(f"{mark} {it['name']} — {it['why']}")
+        if it["amount"]:
+            lines.append(f"   예상: {it['amount']}")
+        if it["how"]:
+            lines.append(f"   할 일: {it['how']}")
+        lines.append(f"   근거: {it['law']}")
+    lines.append("※ '해당할 수 있다'는 판별입니다. 실제 적용은 신청과 기관 확인이 필요해요.")
+    return "\n".join(lines)
+
+
+# 고지서 종류별로 화면에 물어볼 조건(관계없는 질문은 묻지 않는다)
+RELEVANT: dict[str, list[str]] = {
+    "fine": ["livelihood", "housing_edu", "near_poor", "single_parent", "disabled_severe", "disabled", "merit",
+             "minor", "sole_earner", "unemployed", "rehab", "treatment_1m", "disaster", "fine_arrears"],
+    "local_tax": ["disaster", "treatment_6m"],
+    "health_insurance": ["health_arrears_3"],
+    "electricity": ["livelihood", "housing_edu", "near_poor", "single_parent", "disabled_severe", "merit", "merit518",
+                    "independence", "three_kids", "big_family", "newborn", "life_support"],
+    "gas": ["livelihood", "housing_edu", "near_poor", "single_parent", "disabled_severe", "merit", "merit518",
+            "independence", "three_kids"],
+}

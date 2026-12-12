@@ -204,9 +204,25 @@ def test_explain_prompt_comes_from_skill_file():
     ("건강보험료 납입고지서", None, "health_insurance"),
     ("지 급 명 령", "fine", "other"),                  # 띄어 쓴 법원 문서도 거른다
     ("통신요금 청구서", "other", "other"),
+    ("전기요금 청구서 (주택용)", "other", "electricity"),
+    ("도시가스요금 고지서", "other", "gas"),
+    ("수도요금 고지서", "other", "other"),
     (None, "fine", "fine"),                            # 제목이 없으면 모델 판단
 ])
 def test_classify_by_title(title, guess, expected):
     from pipeline import classify
 
     assert classify(title, guess) == expected
+
+
+def test_complete_lines_fills_missing_what_and_amount_from_reading():
+    import pipeline
+    r = pipeline.Reading(fields={"title": "과태료 부과 고지서", "phone": "031-222-3333"},
+                         values={"doc_type": "fine", "amount": 40000, "due_date": "2026-12-26", "phone": "0312223333"},
+                         values_b={})
+    got = pipeline.complete_lines(["얼마·언제까지: 40,000원, 2026년 12월 26일까지", "늦으면: 약 41,680원",
+                                   "도움받을 길: 이의제기는 60일 안에"], r)
+    assert [l.split(":")[0] for l in got] == ["무엇", "얼마·언제까지", "늦으면", "도움받을 길"]
+    assert got[0] == "무엇: 과태료 (과태료 부과 고지서)"
+    assert got[1] == "얼마·언제까지: 40,000원, 2026년 12월 26일까지"  # 모델 줄이 있으면 그대로
+    assert pipeline.complete_lines([], r) == []

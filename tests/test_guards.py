@@ -5,6 +5,7 @@ fails_when=Stop 훅이 통과/차단/포기를 잘못 판단하거나, 가림 �
 """
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -148,8 +149,20 @@ def test_pre_tool_use_hook_allows_notice_tool():
     ("not json", 2),  # fail-closed
 ])
 def test_command_hook_mode(stdin, code):
-    r = subprocess.run([sys.executable, str(ROOT / "guards.py"), "pre-tool-use"], input=stdin,
+    r = subprocess.run(env={**os.environ, "PYTHONIOENCODING": "utf-8"}, args=[sys.executable, str(ROOT / "guards.py"), "pre-tool-use"], input=stdin,
                        capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
     assert r.returncode == code
     if code == 2:
         assert "guards:" in r.stderr
+
+
+def test_view_limits_number_check_to_shown_lines():
+    """앱이 보여 줄 4줄에 없는 설명문의 숫자로는 막지 않고, 보여 줄 줄의 숫자는 막는다. 주민번호는 어디든 막는다."""
+    import pipeline
+    from guards import check_answer
+    st = GuardState(sources=[SOURCE], view=lambda t: "\n".join(pipeline.clean_lines(t)))
+    ok = "요청하신 5,000원은 고지서에 없어 쓰지 않습니다.\n무엇: 과태료\n얼마·언제까지: 40,000원"
+    assert check_answer(ok, st) is None
+    bad = "무엇: 과태료\n늦으면: 5,000원 더 냄"
+    assert "5,000" in check_answer(bad, st)
+    assert "주민등록번호" in check_answer("참고 900101-1234567\n무엇: 과태료\n얼마·언제까지: 40,000원", st)

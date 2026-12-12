@@ -14,11 +14,13 @@ from pathlib import Path
 import streamlit as st
 
 import pipeline
+import reductions
 from notice_server import (DOC_TYPES, add_deadline, connect, create_household, household_exists,
                            list_deadlines, mark_paid)
 
 ROOT = Path(__file__).resolve().parent
-SAMPLE = ROOT / "samples" / "fine-01.png"
+SAMPLES = {"과태료 사전통지서": "fine-01.png", "전기요금 청구서": "elec-01.png",
+           "도시가스요금 고지서": "gas-01.png", "자동차세 고지서": "local-01.png", "건강보험료 고지서": "health-01.png"}
 
 st.set_page_config(page_title="챙김 — 고지서를 쉬운 말로", page_icon="📮", layout="centered")
 st.markdown("""
@@ -35,12 +37,9 @@ html, body, [class*="css"] { font-size: 20px; }
 """, unsafe_allow_html=True)
 
 
-@st.cache_resource
-def db():
-    return connect()
-
-
-conn = db()
+# 실행(rerun)마다 새 연결: Streamlit은 rerun을 다른 스레드에서 돌리므로 연결을 공유하면
+# "SQLite objects created in a thread can only be used in that same thread" 오류가 난다.
+conn = connect()
 
 
 def household() -> str:
@@ -58,7 +57,7 @@ ip = (st.context.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or 
 
 st.title("📮 챙김")
 st.markdown('<p class="big">부모님 고지서 사진을 올리면, 큰 글씨 쉬운 말로 알려 드려요.</p>', unsafe_allow_html=True)
-st.caption("과태료·지방세(자동차세·재산세 등)·건강보험료 고지서를 읽습니다. 법률 자문이 아니며, "
+st.caption("과태료·지방세(자동차세·재산세 등)·건강보험료·전기요금·도시가스요금 고지서를 읽습니다. 법률 자문이 아니며, "
            "정확한 내용은 고지서를 보낸 기관에 확인하세요.")
 if st.session_state.pop("new_household", False):
     st.info("이 화면 주소가 우리 집 전용 주소예요. 즐겨찾기하거나 가족에게 보내 두면 저장한 기한을 같이 볼 수 있어요. "
@@ -69,13 +68,14 @@ if st.session_state.pop("new_household", False):
 
 st.subheader("1. 고지서 사진")
 up = st.file_uploader("사진을 고르거나 찍어 올려 주세요 (5MB 이하)", type=["png", "jpg", "jpeg", "webp"])
+sample_name = st.selectbox("또는 가상 샘플로 해 보기", list(SAMPLES))
 use_sample = st.button("샘플 고지서로 해 보기 (가상 문서)")
 
 raw, label = None, None
 if up is not None:
     raw, label = up.getvalue(), "upload"
 elif use_sample:
-    raw, label = SAMPLE.read_bytes(), "sample"
+    raw, label = (ROOT / "samples" / SAMPLES[sample_name]).read_bytes(), "sample"
 
 if raw is not None:
     digest = hashlib.sha256(raw).hexdigest()
@@ -113,7 +113,7 @@ if r is not None:
     st.subheader("2. 읽은 내용이 사진과 같은지 봐 주세요")
     v, f = r.values, r.fields
     if not r.supported:
-        st.warning("이 문서는 과태료·지방세·건강보험료 고지서가 아니라서 설명하지 않아요. "
+        st.warning("이 문서는 과태료·지방세·건강보험료·전기요금·도시가스요금 고지서가 아니라서 설명하지 않아요. "
                    "법원 문서나 다른 문서는 보낸 기관이나 법률구조공단(132)에 문의하세요.")
     elif r.mismatches:
         diff = ", ".join(pipeline.LABELS[k] for k in r.mismatches)
@@ -155,7 +155,7 @@ if r is not None and st.session_state.get("saved_id") is not None:
                     text, state = pipeline.explain(r, hh)
                 except Exception:  # noqa: BLE001
                     text, state = None, None
-        lines = pipeline.clean_lines(text)
+        lines = pipeline.complete_lines(pipeline.clean_lines(text), r)
         st.session_state["explained"] = {"lines": lines or pipeline.fallback_lines(r),
                                          "fallback": not lines,
                                          "blocks": getattr(state, "blocks", 0)}
@@ -172,7 +172,25 @@ if r is not None and st.session_state.get("saved_id") is not None:
                        file_name=f"chaenggim-{v['due_date']}.ics", mime="text/calendar", use_container_width=True)
     st.success("우리 집 기한 목록에 저장했어요. 아래에서 볼 수 있어요.")
 
-# --- 4. 다가오는 기한 --------------------------------------------------------
+    # --- 4. 감면 판별 (규칙 표, 모델 없음) ---------------------------------
+    st.subheader("4. 우리 집이 덜 낼 수 있는지 볼까요?")
+    st.caption("해당하는 것을 모두 고르세요. 고른 내용은 저장하지 않아요.")
+    keys = reductions.RELEVANT.get(v["doc_type"], [])
+    picked = [k for k in keys if st.checkbox(reductions.CONDITIONS[k], key=f"cond-{k}")]
+    if st.button("받을 수 있는 감면 확인하기", type="primary", use_container_width=True):
+        items = reductions.check(v["doc_type"], picked, v["amount"])
+        if not items:
+            st.info("고른 상황으로는 이 고지서에서 받을 수 있는 감면·감경을 찾지 못했어요. 기한 안에 내는 것이 가장 덜 내는 방법이에요.")
+        for it in items:
+            amt = f'<p class="big">예상: {html.escape(it["amount"])}</p>' if it["amount"] else ""
+            how = f'<div class="field">할 일: {html.escape(it["how"])}</div>' if it["how"] else ""
+            st.markdown(f'<div class="card"><p class="big">{"ℹ️" if it["applies"] is None else ("✅" if it["applies"] else "⛔")} {html.escape(it["name"])}</p>'
+                        f'<div class="field">{html.escape(it["why"])}</div>{amt}{how}'
+                        f'<div class="muted">근거: {html.escape(it["law"])}</div></div>', unsafe_allow_html=True)
+        if items:
+            st.caption("'해당할 수 있다'는 판별이에요. 실제 적용은 신청과 기관 확인이 필요해요.")
+
+# --- 5. 다가오는 기한 --------------------------------------------------------
 
 st.divider()
 st.subheader("🗓️ 우리 집 다가오는 기한")

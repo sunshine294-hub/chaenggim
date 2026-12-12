@@ -4,6 +4,7 @@ Value: protects=공유 AWS 계정의 KB·버킷을 Claude Code가 지우지 못�
 fails_when=삭제 명령이 통과하거나 평범한 조회·동기화가 막힐 때.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ HOOK = Path(__file__).resolve().parents[1] / ".claude" / "hooks" / "protect-shar
 
 
 def run(cmd):
-    return subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"tool_input": {"command": cmd}}),
+    return subprocess.run(env={**os.environ, "PYTHONIOENCODING": "utf-8"}, args=[sys.executable, str(HOOK)], input=json.dumps({"tool_input": {"command": cmd}}),
                           capture_output=True, text=True, encoding="utf-8")
 
 
