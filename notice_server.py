@@ -103,10 +103,11 @@ def estimate_text(doc_type: str, amount: int, due_date: str, pay_date: str | Non
     if doc_type == "fine":
         cut = amount * 20 // 100
         lines.append(f"- 사전통지서라면 의견제출 기한 안에 자진 납부 시 20% 감경: 약 {won(amount - cut)} "
-                     f"(줄어드는 돈 약 {won(cut)})")
+                     f"(줄어드는 돈 약 {won(cut)}). 감경된 금액을 내면 절차가 끝나 의견제출·이의제기를 할 수 없음"
+                     f"(법 제18조②, 시행령 제3조①5의2호)")
         half = amount * 50 // 100
         lines.append(f"- 기초생활수급자·한부모 보호대상자·중증 장애인·국가유공자 상이 1~3급·미성년자가 의견제출 때 "
-                     f"증빙을 내면 최대 50% 감경(체납 중이면 제외): 약 {won(amount - half)} (줄어드는 돈 약 {won(half)})")
+                     f"증빙을 내면 50% 범위에서 감경 가능(행정청 재량, 체납 중이면 제외, 자진납부 감경과 함께 받을 수 있음): 약 {won(amount - half)} (줄어드는 돈 약 {won(half)})")
     if doc_type == "local_tax" and amount < LOCAL_TAX_MONTHLY_MIN:
         lines.append("- 세액 45만원 미만이라 매달 붙는 가산세는 없습니다(고지서별·세목별 기준).")
     if doc_type == "local_tax":

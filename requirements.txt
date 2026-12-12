@@ -1,0 +1,9 @@
+# Python 3.12 (EC2: uv venv .venv) — 2026-12-12 실제 설치 버전
+streamlit==1.68.0
+boto3==1.44.23
+botocore[crt]==1.44.23   # aws login 세션 자격증명에 필요
+claude-agent-sdk==0.2.193
+mcp==2.3.0
+pillow==13.0.0
+numpy==2.5.5
+pytest==9.2.0

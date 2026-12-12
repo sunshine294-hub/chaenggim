@@ -103,3 +103,11 @@ def test_local_tax_under_threshold_note():
 def test_tool_rejects_bad_input(args):
     with pytest.raises(ToolError):
         estimate_penalty(*args)
+
+
+def test_fine_text_warns_paying_reduced_amount_ends_objection():
+    """시행령 제3조①5의2호: 감경액을 내면 의견제출·이의제기 불가 — 감경 안내와 함께 반드시 알린다."""
+    text = estimate_text("fine", 40000, "2026-12-30")
+    assert "이의제기를 할 수 없음" in text and "시행령 제3조①5의2호" in text
+    assert "행정청 재량" in text and "함께 받을 수 있음" in text  # 50%는 범위 감경, 20%와 중복 가능
+    assert "이의제기" not in estimate_text("local_tax", 253500, "2026-12-31")
