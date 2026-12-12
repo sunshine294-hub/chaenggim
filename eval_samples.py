@@ -57,6 +57,7 @@ def main(explain: bool, photo: str | None = None) -> int:
             lines = pipeline.complete_lines(raw, r)
             row.update(filled=4 - len(raw) if raw else 0)
             row.update(explain_secs=time.time() - t, blocks=state.blocks, gave_up=state.gave_up,
+                       block_reasons=[why for _, why in state.attempts if why],
                        lines=lines, four_lines=len(lines) == 4,
                        residual=unsupported("\n".join(lines), state.sources) if lines else ["(대체 문구)"])
         rows.append(row)
@@ -88,6 +89,7 @@ def main(explain: bool, photo: str | None = None) -> int:
         for r in rows:
             if r.get("lines"):
                 md += [f"**{r['name']}**", ""] + [f"- {l}" for l in r["lines"]] + [""]
+                md += [f"> 훅이 막은 이유: {why}" for why in r.get("block_reasons", [])] + ([""] if r.get("block_reasons") else [])
     out.write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md[:3]))
     return 0 if correct == total and all(r["refused_ok"] for r in rows) else 1

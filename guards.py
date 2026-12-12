@@ -52,6 +52,59 @@ def has_unmasked_rrn(text: str) -> bool:
     return any(not m.group(0).endswith("******") for m in _RRN.finditer(text))
 
 
+# --- 조문 표기 검사 ------------------------------------------------------------
+# 숫자 검사는 "근거에 있는 숫자인가"만 본다. 그래서 "도시가스 공급규정 제20조의3"처럼(실제로는 도시가스사업법 조문)
+# 근거에 있는 조 번호를 다른 법령에 붙여도 통과했다(2026-12-12 공개 주소 검증에서 발견).
+# 법령 이름과 조 번호가 근거의 같은 줄에 함께 있거나, 그 법령 문서(제목·[출처] 줄에 이름이 있는 조각) 안의
+# 조문 제목 줄("## 제82조(…)" 또는 "제82조(…) ①…"로 시작하는 줄)에 조 번호가 있어야 통과시킨다.
+# 조각 머리의 "출처:" 줄은 다른 법령 표기가 섞여 있어 근거로 보지 않는다.
+# "법 제18조", "시행령 제3조"처럼 이름 없는 줄임 표기는 어느 법령인지 알 수 없어 검사하지 않는다.
+_LAW_SUFFIX = r"(?:법|시행령|시행규칙|규칙|규정|약관|세칙|지침)"
+_CITE = re.compile(r"([가-힣·]+" + _LAW_SUFFIX + r")(?:\s+(시행령|시행규칙))?\s*(제\d+조(?:의\d+)?)")
+_BARE = {"법", "시행령", "시행규칙", "규칙", "규정", "약관", "세칙", "지침", "영", "같은법", "이법"}
+
+
+def _segments(sources: list[str]) -> list[str]:
+    out = []
+    for src in sources:
+        out += [seg for seg in re.split(r"\n(?=\[출처:)", src) if seg.strip()]
+    return out
+
+
+def _article_in(article: str, line: str) -> bool:
+    return re.search(re.escape(article) + r"(?!의\d)", line) is not None
+
+
+def _cited_in(names: list[str], article: str, seg: str) -> bool:
+    lines = seg.splitlines()
+    header = "\n".join(l for l in lines if l.startswith(("#", "[출처")))
+    for line in lines:
+        if line.startswith("출처:") or not _article_in(article, line):
+            continue
+        if all(n in line for n in names):
+            return True
+        is_article_title = line.startswith("##") or line.lstrip().startswith(article)
+        if is_article_title and all(n in header for n in names):
+            return True
+    return False
+
+
+def unsupported_citations(text: str, sources: list[str]) -> list[str]:
+    """근거 어디에도 '법령 이름 + 조 번호'가 함께 나오지 않는 인용 목록."""
+    segs = _segments(sources)
+    bad = []
+    for m in _CITE.finditer(text):
+        name, sub, art = m.group(1), m.group(2), m.group(3)
+        if name in _BARE:
+            continue
+        names = [name] + ([sub] if sub else [])
+        if not any(_cited_in(names, art, seg) for seg in segs):
+            label = " ".join(names) + " " + art
+            if label not in bad:
+                bad.append(label)
+    return bad
+
+
 def tool_allowed(name: str) -> bool:
     return name.startswith(TOOL_PREFIX) or name in EXTRA_ALLOWED_TOOLS
 
@@ -79,6 +132,10 @@ def check_answer(answer: str, state: GuardState) -> str | None:
     if bad:
         return ("고지서 원문과 도구 결과에 없는 숫자가 있습니다: " + ", ".join(bad)
                 + ". 원문에 있는 숫자만 쓰고, 모르면 '고지서에서 확인하세요'라고 쓰세요.")
+    cites = unsupported_citations(shown, state.sources)
+    if cites:
+        return ("근거 문서와 맞지 않는 법령·조문 표기가 있습니다: " + ", ".join(cites)
+                + ". 도구 결과에 함께 적힌 법령 이름과 조문을 그대로 쓰세요.")
     return None
 
 

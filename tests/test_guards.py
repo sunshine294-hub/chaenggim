@@ -166,3 +166,36 @@ def test_view_limits_number_check_to_shown_lines():
     bad = "무엇: 과태료\n늦으면: 5,000원 더 냄"
     assert "5,000" in check_answer(bad, st)
     assert "주민등록번호" in check_answer("참고 900101-1234567\n무엇: 과태료\n얼마·언제까지: 40,000원", st)
+
+
+# 실제 Bedrock KB 조각과 같은 모양: 문서 제목·절 제목·문서 출처 줄이 조각마다 붙는다(kb.export_sections)
+_GAS_SRC = "출처: 경기도 도시가스 공급규정(도시가스사업법 제20조에 따라 시·도지사가 승인)"
+KB_GAS = ("[출처: 도시가스요금__05.md]\n# 도시가스 공급규정 (가산금·요금 경감)\n## 사회적 배려대상자 도시가스요금 경감 (정부24 안내)\n"
+          + _GAS_SRC + "\n\n근거: 도시가스사업법 제20조의3, 같은 법 시행규칙 제34조\n\n"
+          "[출처: 도시가스요금__01.md]\n# 도시가스 공급규정 (가산금·요금 경감)\n## 경기도 도시가스 공급규정 제9조②(요금 납부기한 경과)\n"
+          + _GAS_SRC + "\n\n② 가산금 ... (제21조⑥ 참조)\n\n"
+          "[출처: 국민건강보험법__03.md]\n# 국민건강보험법 (건강보험료 연체금·분할납부)\n## 제82조(체납보험료의 분할납부)\n"
+          "출처: law.go.kr\n\n제82조(체납보험료의 분할납부) ① 공단은 ...")
+
+
+def test_citation_must_match_law_and_article_in_same_source():
+    from guards import unsupported_citations
+    # 2026-12-12 공개 주소 검증에서 실제로 나온 오류: 도시가스사업법 조문을 공급규정이라고 씀
+    assert unsupported_citations("경감 신청(도시가스 공급규정 제20조의3)", [KB_GAS]) == ["공급규정 제20조의3"]
+    assert unsupported_citations("경감 신청(도시가스사업법 제20조의3)", [KB_GAS]) == []
+    assert unsupported_citations("가산금(경기도 공급규정 제9조②)", [KB_GAS]) == []
+    assert unsupported_citations("법 제18조②, 시행령 제3조①5의2호", [KB_GAS]) == []  # 이름 없는 줄임 표기는 검사 안 함
+    assert unsupported_citations("도시가스사업법 시행규칙 제34조", [KB_GAS]) == []
+    assert unsupported_citations("국민건강보험법 제82조에 따라", [KB_GAS]) == []  # 문서 제목 + 조문 제목 줄
+    assert unsupported_citations("국민건강보험법 제80조", [KB_GAS]) == ["국민건강보험법 제80조"]
+    assert unsupported_citations("도시가스 공급규정 제9조", [KB_GAS]) == []
+    # 조 번호가 '제20조의3'만 있으면 '제20조'는 근거가 아님
+    assert unsupported_citations("도시가스사업법 제20조", [KB_GAS]) == ["도시가스사업법 제20조"]
+
+
+def test_check_answer_blocks_wrong_citation_in_shown_lines():
+    import pipeline
+    from guards import check_answer
+    st = GuardState(sources=[KB_GAS], view=lambda t: "\n".join(pipeline.clean_lines(t)))
+    why = check_answer("무엇: 도시가스요금\n도움받을 길: 경감 신청(도시가스 공급규정 제20조의3)", st)
+    assert why and "공급규정 제20조의3" in why
