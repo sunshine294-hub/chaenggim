@@ -5,7 +5,7 @@ Branch: unknown (git 저장소 아님)
 Repo: 새 공개 저장소 `sunshine294-hub/chaenggim` (서비스 이름: 챙김)
 Status: APPROVED (2026-12-12)
 Mode: Builder
-Supersedes: gangg-unknown-design-20261212-152226.md
+Supersedes: 이전 설계 초안(2026-12-12 15:22)
 
 ## Binding decisions (Eng Review 2026-12-12) — 아래 본문과 다르면 이 절이 우선한다
 
@@ -188,7 +188,7 @@ Supersedes: gangg-unknown-design-20261212-152226.md
 
 # Eng Review (/plan-eng-review, 2026-12-12)
 
-Target: 이 설계 문서(plan). 저장소 코드 없음(새 프로젝트). 재사용 후보: `C:\Users\gangg\video-kb\.claude\hooks\require-citations.py`(199줄, stop_hook_active·재시도 상태 관리), `guard-demo.py`(37줄), Day6 `kb_server.py`(EC2 `~/mcp-lab`).
+Target: 이 설계 문서(plan). 저장소 코드 없음(새 프로젝트). 재사용 후보: 이전 수업 과제의 `require-citations.py`(199줄, stop_hook_active·재시도 상태 관리), `guard-demo.py`(37줄), Day6 `kb_server.py`(EC2 `~/mcp-lab`).
 
 ## Scope Challenge
 
