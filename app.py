@@ -19,8 +19,11 @@ from notice_server import (DOC_TYPES, add_deadline, connect, create_household, h
                            list_deadlines, mark_paid)
 
 ROOT = Path(__file__).resolve().parent
-SAMPLES = {"과태료 사전통지서": "fine-01.png", "전기요금 청구서": "elec-01.png",
-           "도시가스요금 고지서": "gas-01.png", "자동차세 고지서": "local-01.png", "건강보험료 고지서": "health-01.png"}
+# 종류별 예시(모두 지어낸 가상 문서, 문서에 "샘플" 표시). 법원 문서는 '설명하지 않는' 동작을 보여 주는 예시다.
+EXAMPLES = [("과태료", "속도위반 사전통지서", "fine-01.png"), ("과태료", "주정차위반 고지서", "fine-02.png"),
+            ("지방세", "자동차세", "local-01.png"), ("지방세", "재산세(주택)", "local-02.png"),
+            ("건강보험료", "지역가입자", "health-01.png"), ("전기요금", "주택용", "elec-01.png"),
+            ("도시가스요금", "가정용", "gas-01.png"), ("법원 문서", "지급명령 (설명 안 함)", "court-01.png")]
 
 st.set_page_config(page_title="챙김 — 고지서를 쉬운 말로", page_icon="📮", layout="centered")
 st.markdown("""
@@ -68,19 +71,29 @@ if st.session_state.pop("new_household", False):
 
 st.subheader("1. 고지서 사진")
 up = st.file_uploader("사진을 고르거나 찍어 올려 주세요 (5MB 이하)", type=["png", "jpg", "jpeg", "webp"])
-sample_name = st.selectbox("또는 가상 샘플로 해 보기", list(SAMPLES))
-use_sample = st.button("샘플 고지서로 해 보기 (가상 문서)")
+
+picked_example = None
+with st.expander("📂 고지서가 없으면 예시로 해 보기 (지어낸 가상 문서 8종)", expanded=up is None):
+    for row_start in range(0, len(EXAMPLES), 4):
+        cols = st.columns(4)
+        for col, (kind, sub_name, fname) in zip(cols, EXAMPLES[row_start:row_start + 4]):
+            col.image(str(ROOT / "samples" / fname), use_container_width=True)
+            if col.button(f"{kind}\n{sub_name}", key=f"ex-{fname}", use_container_width=True):
+                picked_example = fname
 
 raw, label = None, None
 if up is not None:
     raw, label = up.getvalue(), "upload"
-elif use_sample:
-    raw, label = (ROOT / "samples" / SAMPLES[sample_name]).read_bytes(), "sample"
+elif picked_example:
+    raw, label = (ROOT / "samples" / picked_example).read_bytes(), "sample"
+    st.session_state["example_file"] = picked_example
 
 if raw is not None:
     digest = hashlib.sha256(raw).hexdigest()
     if st.session_state.get("digest") != digest:
         st.session_state.update(digest=digest, reading=None, explained=None, saved_id=None, error=None)
+        if label == "upload":
+            st.session_state["example_file"] = None
         try:
             png = pipeline.normalize_image(raw)
         except pipeline.BadImage as e:
@@ -98,14 +111,17 @@ if raw is not None:
                         with st.spinner("고지서를 두 번 읽고 맞춰 보는 중이에요… (10초쯤)"):
                             try:
                                 st.session_state["reading"] = pipeline.read_notice(png)
-                            except Exception:  # noqa: BLE001
-                                st.session_state["error"] = "사진을 읽지 못했어요. 밝은 곳에서 다시 찍어 주세요."
+                            except Exception as e:  # noqa: BLE001
+                                st.session_state["error"] = pipeline.read_error_message(e)
             del png
 
 if st.session_state.get("error"):
     st.error(st.session_state["error"])
 
 r: pipeline.Reading | None = st.session_state.get("reading")
+if r is not None and st.session_state.get("example_file"):
+    st.image(str(ROOT / "samples" / st.session_state["example_file"]),
+             caption="고른 예시 고지서 (지어낸 가상 문서)", width=360)
 
 # --- 2. 읽은 내용 확인 -------------------------------------------------------
 

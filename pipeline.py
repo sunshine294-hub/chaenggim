@@ -357,6 +357,19 @@ USAGE_SCHEMA = "CREATE TABLE IF NOT EXISTS usage (key TEXT, day TEXT, n INTEGER 
 _SLOTS = threading.BoundedSemaphore(2)
 
 
+def read_error_message(e: Exception) -> str:
+    """판독 실패를 사용자에게 알릴 문구. AWS 인증·연결 문제를 사진 탓으로 안내하지 않는다.
+    (2026-12-13 서버 로그인 세션 만료 때 '밝은 곳에서 다시 찍어 주세요'가 나와 고침.) 원인 종류만 로그에 남긴다."""
+    import sys
+
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    print(f"read_notice failed: {type(e).__name__}", file=sys.stderr)
+    if isinstance(e, (BotoCoreError, ClientError)):
+        return "지금 서비스 연결에 문제가 있어 사진을 읽지 못했어요. 사진 문제는 아니에요. 잠시 뒤에 다시 해 주세요."
+    return "사진을 읽지 못했어요. 밝은 곳에서 다시 찍어 주세요."
+
+
 def take_quota(conn, keys: list[str], today: dt.date | None = None) -> bool:
     """keys(가구, IP)마다 하루 20회, 전체 하루 300회. 하나라도 넘으면 False(차감하지 않음)."""
     day = (today or dt.date.today()).isoformat()

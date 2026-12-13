@@ -226,3 +226,23 @@ def test_complete_lines_fills_missing_what_and_amount_from_reading():
     assert got[0] == "무엇: 과태료 (과태료 부과 고지서)"
     assert got[1] == "얼마·언제까지: 40,000원, 2026년 12월 26일까지"  # 모델 줄이 있으면 그대로
     assert pipeline.complete_lines([], r) == []
+
+
+def test_read_error_message_does_not_blame_photo_for_aws_errors():
+    from botocore.exceptions import ClientError, NoCredentialsError
+    import pipeline
+    assert "사진 문제는 아니에요" in pipeline.read_error_message(NoCredentialsError())
+    assert "사진 문제는 아니에요" in pipeline.read_error_message(
+        ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "Converse"))
+    assert "밝은 곳" in pipeline.read_error_message(ValueError("bad json"))
+
+
+def test_every_example_file_exists_and_is_marked_sample():
+    import ast, pathlib
+    src = pathlib.Path(__file__).resolve().parents[1] / "app.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    ex = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "EXAMPLES")
+    files = [t.elts[2].value for t in ex.value.elts]
+    assert len(files) == 8 and len(set(files)) == 8
+    for f in files:
+        assert (src.parent / "samples" / f).exists()
