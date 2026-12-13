@@ -98,26 +98,33 @@ def speech_html(text: str, *, parts=None) -> str:
 
 _SPEECH_HTML = """<!doctype html>
 <html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root { color-scheme: light; font: 18px/1.4 system-ui, sans-serif; }
-body { margin: 0; background:white; color:#21433b; }
-div { display: flex; gap: 8px; }
-button { background: #165754; color: white; border: 2px solid #165754; border-radius: 10px;
-         font: inherit; font-weight: 700; min-height: 50px; flex: 1; cursor: pointer; }
-button:disabled { color: #4a5055; background: #e6eaed; border-color: #e6eaed; cursor: default; }
-button:focus-visible { outline: 3px solid #ea8f00; outline-offset: -4px; }
-p { margin: 5px 0 0; word-break: keep-all; font-size: 16px; }
-audio { width:100%; height:40px; margin-top:5px; }
-audio:not([hidden]) { display:block; }
+:root { color-scheme: light; font: 18px/1.35 system-ui, sans-serif; }
+body { margin: 0; color: #21433b; }
+button { display: flex; align-items: center; justify-content: center; gap: 12px;
+         width: 100%; min-height: 64px; padding: 10px; cursor: pointer;
+         background: #126153; color: white; border: 0; border-radius: 15px;
+         font: inherit; font-size: 1.25rem; font-weight: 700; }
+button::before { content: ""; width: 18px; height: 20px; background: currentColor;
+                 clip-path: polygon(9% 0, 100% 50%, 9% 100%); }
+button[data-playing]::before { clip-path: polygon(5% 0, 38% 0, 38% 100%, 62% 100%, 62% 0, 95% 0, 95% 100%, 5% 100%); }
+button:active { background: #0d4b40; }
+button:disabled { color: #4a5055; background: #e6eaed; cursor: default; }
+button:focus-visible { outline: 3px solid #ffcc5e; outline-offset: -5px; }
+[hidden] { display: none; }
+audio:not([hidden]) { display: block; width: 100%; height: 48px; }
+p { margin: 0; font-size: 16px; word-break: keep-all; }
+p:not(.error) { position: absolute; height: 1px; width: 1px; overflow: hidden; clip-path: inset(50%); }
+body:has(.error) button { min-height: 50px; }
 </style></head><body>
-<div><button id="read" disabled>읽어 주기</button><button id="stop" disabled>멈춤</button></div>
-<audio id="player" aria-label="한국어 음성 재생 위치와 속도" controls preload="metadata" hidden></audio>
-<p id="status" role="status" aria-live="polite">안내 음성을 준비하고 있어요.</p>
+<button type="button" id="read" disabled>읽어 주기</button>
+<audio id="player" aria-label="한국어 음성 재생" preload="metadata" hidden></audio>
+<p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
 <span hidden id="message">{{message}}</span>
 <script>
 (() => {
   const read = document.getElementById('read');
-  const stop = document.getElementById('stop');
   const status = document.getElementById('status');
   const text = document.getElementById('message').textContent.trim();
   const player = document.getElementById('player');
@@ -125,120 +132,126 @@ audio:not([hidden]) { display:block; }
   let bus;
   try { bus = new BroadcastChannel('chaenggim-guidance'); } catch {}
   const announce = () => bus?.postMessage('playing');
+  function show(label, message = '', error = false) {
+    read.textContent = label;
+    read.toggleAttribute('data-playing', label === '멈춤');
+    status.classList.toggle('error', error);
+    status.textContent = message;
+  }
+  function unavailable(message) {
+    read.disabled = true;
+    show('읽어 주기', message, true);
+  }
+  function stopWhenInactive(stop) {
+    if (bus) bus.onmessage = stop;
+    window.addEventListener('pagehide', stop);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
+  }
   if (audio && player.canPlayType('audio/mpeg')) {
     let failed = false;
-    const pause = () => {
+    function pause() {
       if (!player.paused) player.pause();
-    };
-    const onRead = () => {
-      if (player.ended) player.currentTime = 0;
-      const started = player.play();
-      if (started) started.catch(e => {
-        if (failed || e.name === 'AbortError') return;
-        if (e.name === 'NotSupportedError') return fallback();
-        status.textContent = '아래 재생 버튼을 직접 눌러 주세요.';
-      });
-    };
-    const onStop = pause;
+    }
     function fallback() {
       if (failed) return;
       failed = true;
       pause();
       player.hidden = true;
-      read.removeEventListener('click', onRead);
-      stop.removeEventListener('click', onStop);
-      read.disabled = stop.disabled = true;
+      player.controls = false;
+      read.hidden = false;
+      read.removeEventListener('click', toggle);
       localSpeech();
+    }
+    function playError(e) {
+      if (failed || e.name === 'AbortError') return;
+      if (e.name === 'NotSupportedError') return fallback();
+      read.hidden = true;
+      player.controls = true;
+      player.hidden = false;
+      show('읽어 주기', '재생 버튼을 직접 눌러 주세요.', true);
+      player.focus();
+    }
+    function toggle() {
+      if (!player.paused) return pause();
+      if (player.ended) player.currentTime = 0;
+      try { player.play()?.catch(playError); } catch (e) { playError(e); }
     }
     player.addEventListener('error', fallback);
     player.addEventListener('play', () => {
+      if (failed || player.paused) return;
       announce();
-      read.textContent = '읽어 주기';
-      read.disabled = true;
-      stop.disabled = false;
-      status.textContent = '읽고 있어요.';
+      show('멈춤', '읽고 있어요.');
     });
     player.addEventListener('pause', () => {
-      if (failed) return;
-      read.disabled = false;
-      stop.disabled = true;
-      if (player.currentTime && !player.ended) {
-        read.textContent = '이어서 듣기';
-        status.textContent = '잠시 멈췄어요.';
-      }
+      if (!failed && !player.ended && player.paused) show('이어서 듣기', '잠시 멈췄어요.');
     });
     player.addEventListener('ended', () => {
-      read.disabled = false;
-      read.textContent = '다시 듣기';
-      stop.disabled = true;
-      status.textContent = '다 읽었어요.';
+      if (!failed) show('다시 듣기', '다 읽었어요.');
     });
-    read.addEventListener('click', onRead);
-    stop.addEventListener('click', onStop);
-    if (bus) bus.onmessage = pause;
-    window.addEventListener('pagehide', pause);
-    document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
-    player.hidden = false;
+    read.addEventListener('click', toggle);
+    stopWhenInactive(pause);
     read.disabled = false;
-    status.textContent = '한국어 음성이 설치되어 있지 않아도 들을 수 있어요.';
     player.src = 'data:audio/mpeg;base64,' + audio;
     return;
   }
   localSpeech();
   function localSpeech() {
-  const synth = window.speechSynthesis;
-  if (!synth || !window.SpeechSynthesisUtterance || !synth.getVoices) {
-    status.textContent = '이 브라우저에서는 읽어 주기를 사용할 수 없어요.';
-    return;
-  }
-  if (!text) {
-    status.textContent = '읽을 내용이 없어요.';
-    return;
-  }
-  const localVoice = () => synth.getVoices().find(v =>
-    v.localService === true && /^ko(?:[-_]|$)/i.test(v.lang));
-  let current = null;
-  function refresh(message) {
-    if (current) return;
-    stop.disabled = true;
-    read.disabled = !localVoice();
-    status.textContent = read.disabled ? '이 기기에서 쓸 수 있는 한국어 음성이 없어요.' :
-      (message || '이 기기의 한국어 음성으로 읽어 드려요.');
-  }
-  function cancel() {
-    if (!current) return;
-    current = null;
-    synth.cancel();
-    refresh('읽기를 멈췄어요.');
-  }
-  read.addEventListener('click', () => {
-    if (current) return;
-    const voice = localVoice();
-    if (!voice) return refresh();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = voice.lang;
-    utterance.voice = voice;
-    utterance.rate = 0.9;
-    current = utterance;
-    read.disabled = true;
-    stop.disabled = false;
-    status.textContent = '읽고 있어요.';
-    function finish(message) {
-      if (current !== utterance) return;
-      current = null;
-      refresh(message);
+    const synth = window.speechSynthesis;
+    if (!synth || !window.SpeechSynthesisUtterance || !synth.getVoices) {
+      return unavailable('음성 읽기를 지원하지 않아요.');
     }
-    utterance.onend = () => finish('다 읽었어요.');
-    utterance.onerror = () => finish('읽지 못했어요. 기기의 음성 설정을 확인해 주세요.');
-    announce();
-    try { synth.speak(utterance); } catch { utterance.onerror(); }
-  });
-  stop.addEventListener('click', cancel);
-  if (bus) bus.onmessage = cancel;
-  window.addEventListener('pagehide', cancel);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
-  synth.addEventListener('voiceschanged', () => refresh());
-  refresh();
+    if (!text) return unavailable('읽을 내용이 없어요.');
+    const localVoice = () => synth.getVoices().find(v =>
+      v.localService === true && /^ko(?:[-_]|$)/i.test(v.lang));
+    let current = null;
+    function refresh() {
+      if (current) return;
+      if (!localVoice()) return unavailable('기기에 한국어 음성이 없어요.');
+      read.disabled = false;
+      show('읽어 주기');
+    }
+    function cancel() {
+      if (!current) return;
+      current = null;
+      synth.cancel();
+      show('다시 듣기', '읽기를 멈췄어요.');
+    }
+    read.addEventListener('click', () => {
+      if (current) {
+        if (synth.paused) {
+          announce();
+          synth.resume();
+          show('멈춤', '읽고 있어요.');
+        } else {
+          synth.pause();
+          show('이어서 듣기', '잠시 멈췄어요.');
+        }
+        return;
+      }
+      const voice = localVoice();
+      if (!voice) return refresh();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = voice.lang;
+      utterance.voice = voice;
+      utterance.rate = 0.9;
+      current = utterance;
+      show('멈춤', '읽고 있어요.');
+      function finish(error) {
+        if (current !== utterance) return;
+        current = null;
+        show('다시 듣기', error ? '읽지 못했어요. 다시 시도해 주세요.' : '다 읽었어요.', error);
+      }
+      utterance.onend = () => finish(false);
+      utterance.onerror = () => finish(true);
+      announce();
+      try {
+        if (synth.paused) synth.resume();
+        synth.speak(utterance);
+      } catch { finish(true); }
+    });
+    stopWhenInactive(cancel);
+    synth.addEventListener('voiceschanged', refresh);
+    refresh();
   }
 })();
 </script></body></html>"""

@@ -14,6 +14,7 @@ import guidance
 import mobile_voice
 import pipeline
 import reductions
+import presentation as ui
 from family import family_list, save_choice
 from notice_server import (DOC_TYPES, LAW, STAGE_LABELS, add_months, connect, household_exists,
                            penalty_added)
@@ -25,20 +26,8 @@ CONTACTS = {
     "local_tax": ("위택스 지방세 상담", "https://chatbot.wetax.go.kr/"),
 }
 
-st.set_page_config(page_title="챙김 — 고지서를 쉬운 말로", page_icon="📮", layout="centered")
-st.html("""
-<style>
-.stMainBlockContainer {padding-top:2rem; max-width:52rem}
-.stMain button, .stMain [data-testid="stCheckbox"] label {min-height:3rem}
-.stMain button p, .stMain [data-testid="stCheckbox"] p {font-size:1.09rem}
-.stMain p {line-height:1.65}
-.ch-line {color:#163e36;font-size:1.31rem;line-height:1.55;word-break:keep-all;overflow-wrap:anywhere}
-.ch-next {border-left:.35rem solid #186750; background:#eef6ef;border-radius:7px;
-  padding:1.15rem;color:#163e36;line-height:1.55;font-size:1.23rem;word-break:keep-all}
-.ch-next strong {display:block;font-size:1.48rem;margin-bottom:.5rem}
-.ch-date {background:#fff2ce;color:#493515;padding:.75rem;border-radius:8px;font-weight:700;font-size:1.2rem}
-</style>
-""")
+st.set_page_config(page_title="챙김 · 고지서를 쉬운 말로", page_icon="📮", layout="centered")
+st.html(ui.STYLE)
 ss = st.session_state
 today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
 conn = connect()
@@ -51,7 +40,7 @@ ss.setdefault("quota_id", secrets.token_urlsafe(16))
 def clear_document():
     for key in list(ss):
         if key in {"reading", "sample", "confirmed", "saved_id", "more", "include_amount",
-                   "error", "checked", "date-personal", "practice", "preview"} or key.startswith("cond-"):
+                   "error", "checked", "date-personal", "practice", "preview", "camera"} or key.startswith("cond-"):
             del ss[key]
     ss.serial += 1
     ss.to_top = True
@@ -91,14 +80,32 @@ def read_upload(raw):
                 ss.error = pipeline.read_error_message(exc)
 
 
+def open_camera():
+    ss.camera = True
+    ss.to_top = True
+
+
 def open_document():
-    st.subheader("고지서 사진을 골라 주세요")
-    st.caption("전기·도시가스 요금, 건강보험료, 지방세, 과태료를 읽어요. 정확한 내용은 발급 기관에 확인하세요.")
-    st.info("사진은 AI 판독을 위해 AWS Bedrock으로 전송돼요. 이름, 주소, 주민번호, 계좌 등은 올리기 전에 가려 주세요. 사진은 챙김 DB에 저장하지 않아요.")
-    uploaded = st.file_uploader("사진 선택 또는 촬영 · 최대 5MB", type=["png", "jpg", "jpeg", "webp"],
-                                key=f"upload-{ss.serial}")
+    if ss.get("camera"):
+        st.subheader("고지서 전체가 보이게 찍어 주세요")
+        st.write("이름과 주소, 주민번호, 계좌번호를 가리고 제목과 날짜는 잘 보이게 해 주세요.")
+        st.caption("촬영하면 AI 판독을 위해 사진을 AWS Bedrock으로 보내요.")
+        uploaded = st.camera_input("고지서 찍기", key=f"camera-{ss.serial}", resolution="1080p")
+        st.button("돌아가서 사진 가져오기", key="camera-back", icon=":material/arrow_back:",
+                  on_click=clear_document, width="stretch")
+        st.caption("카메라를 쓸 수 없다면 휴대폰으로 미리 찍은 사진을 가져오세요.")
+    else:
+        st.html('<div class="ch-safe"><strong>이름·주소·주민번호 등은 가려 주세요.</strong><br>'
+                '사진은 AI 판독용으로만 전송돼요.</div>')
+        st.button("고지서 찍기", type="primary", icon=":material/photo_camera:", key="camera-start",
+                  on_click=open_camera, width="stretch")
+        uploaded = st.file_uploader("사진 가져오기", type=["png", "jpg", "jpeg", "webp"],
+                                    key=f"upload-{ss.serial}", label_visibility="collapsed")
+        st.html(ui.LABEL_UPLOAD, unsafe_allow_javascript=True)
+        st.html('<div class="ch-safe">5MB 이하 · JPG, PNG, WEBP</div>')
     if uploaded is not None:
         ss.to_top = True
+        ss.pop("camera", None)
         raw = uploaded.getvalue()
         sample = examples.DIGESTS.get(hashlib.sha256(raw).hexdigest())
         if sample:
@@ -106,8 +113,10 @@ def open_document():
         else:
             read_upload(raw)
         st.rerun()
-    with st.expander("사진 없이 가상 고지서로 연습하기", expanded=not hh):
-        st.caption("미리 준비한 내용으로 연습해요. AI 판독, 가족 저장, 달력 등록은 실행하지 않아요.")
+    if ss.get("camera"):
+        return
+    with st.expander("예시로 연습하기", icon=":material/menu_book:", key="examples"):
+        st.caption("실제 사진이 없어도 해 볼 수 있어요. 연습한 내용은 저장되지 않아요.")
         thumbnails = st.checkbox("예시 사진도 함께 보기", key="thumbnails")
         cols = st.columns(2)
         for i, (name, (doc, label, *_)) in enumerate(examples.SAMPLES.items()):
@@ -120,28 +129,34 @@ def open_document():
                 st.rerun()
 
 
-def assistance(info, text, doc, stage="unknown", amount=None, due=None):
+def listen(info, text, doc, stage="unknown", amount=None, due=None):
     try:
         parts = mobile_voice.clips_for(info, doc, stage, amount, due)
     except (KeyError, ValueError):
         # 숫자를 정확히 표현할 수 없을 때 잘못된 음원을 재생하지 않는다.
         parts = None
-    st.iframe(guidance.speech_html(text, parts=parts), height=164, alt="한국어로 안내 듣기")
-    with st.expander("기관에 전화할 때 이렇게 물어보세요"):
+    st.iframe(guidance.speech_html(text, parts=parts), height=80, alt="한국어로 안내 듣기")
+
+
+def ask_for_help(info, doc, phone=None):
+    with st.expander("도움을 부탁할래요", icon=":material/forum:", key=f"support-{ss.serial}"):
+        st.markdown("**기관에 직접 물어볼 때**")
         large("“" + info["question"] + "”")
-        st.caption("발급 기관의 공식 홈페이지에서 대표번호를 확인하세요. 고지서에 적힌 번호의 진위는 확인하지 못해요.")
+        st.iframe(guidance.speech_html(info["question"], parts=[info["question"]]),
+                  height=80, alt="전화 질문 듣기")
+        if phone and not ss.get("sample"):
+            st.text(f"고지서에 적힌 번호 · {phone} (진위 미확인)")
         if doc in CONTACTS and not ss.get("sample"):
             label, url = CONTACTS[doc]
             st.markdown(f"기관 안내 · [{label}]({url})")
-        st.iframe(guidance.speech_html(info["question"], parts=[info["question"]]),
-                  height=164, alt="전화 질문 듣기")
-    with st.expander("가족에게 문구만 보내 도움 요청하기"):
-        st.caption("문구를 복사해 직접 보내세요. 금액, 가족 상황, 우리 집 주소는 들어가지 않아요.")
+        st.caption("전화하기 전에 발급 기관의 공식 홈페이지에서 번호를 확인하세요.")
+        st.markdown("**가족이나 가까운 분에게 부탁할 때**")
         st.code(info["family"], language=None, wrap_lines=True)
+        st.caption("이 문구만 복사해서 보내세요. 금액이나 우리 집 주소는 들어가지 않아요.")
 
 
 def verify(r, stage, sample):
-    st.subheader("사진과 맞는지 확인해 주세요")
+    st.subheader("고지서와 같은가요?")
     if not r.supported:
         st.warning("이 종류는 설명할 수 없어요. 문서를 보낸 기관에 직접 문의하세요.")
         return
@@ -158,23 +173,29 @@ def verify(r, stage, sample):
     if stage == "unknown":
         st.warning(info["headline"] + " 제목과 날짜 옆 글씨가 함께 보이게 다시 찍어 주세요.")
         st.write(info["lesson"])
-        assistance(info, info["headline"] + " " + info["action"], v["doc_type"])
+        listen(info, info["headline"] + " " + info["action"], v["doc_type"])
+        ask_for_help(info, v["doc_type"])
         return
     with st.container(border=True):
         large(str(r.fields.get("title") or DOC_TYPES[v["doc_type"]]))
         large(f"고지서에 적힌 금액  {v['amount']:,}원")
-        st.html(f'<div class="ch-date">{STAGE_LABELS[stage]} · {html.escape(v["due_date"])}</div>')
+        st.html(f'<div class="ch-date">{STAGE_LABELS[stage]} · {ui.date_text(v["due_date"])}</div>')
         if not sample:
             st.text("문서에 적힌 문의 번호 (진위 미확인)  " + (v["phone"] or "읽지 못했어요"))
-        st.write(info["lesson"])
     if sample:
         for label, image in examples.lesson_rows(sample):
-            st.image(image, caption=label, width="stretch")
-        with st.expander("예시 고지서 전체 보기"):
+            if label in ("금액", "기한"):
+                st.image(image, width="stretch")
+        with st.expander("고지서 읽는 법과 원본 보기", icon=":material/search:"):
+            st.write(info["lesson"])
+            for label, image in examples.lesson_rows(sample):
+                if label.startswith("문의처"):
+                    st.image(image, caption=label, width="stretch")
             st.image(str(examples.ROOT / sample))
     else:
         # 확인 전까지 세션 메모리에만 둔다. 공개 미디어 URL 또는 파일을 만들지 않는다.
         with st.expander("내 사진과 대조하기", expanded=True):
+            st.write(info["lesson"])
             file = ss.get("preview")
             if file is not None:
                 data = base64.b64encode(file).decode("ascii")
@@ -229,7 +250,6 @@ def details(r, sample, stage):
 
 def benefits(v, stage):
     doc = v["doc_type"]
-    st.subheader("감면이나 분할납부 알아보기")
     st.caption("해당하는 상황만 선택하세요. 선택 내용은 가족 목록에 저장하지 않아요.")
     picked = [key for key in reductions.RELEVANT.get(doc, [])
               if st.checkbox(reductions.CONDITIONS[key], key="cond-" + key)]
@@ -257,50 +277,62 @@ def benefits(v, stage):
         st.caption("가능성을 살펴본 결과예요. 실제 적용과 금액은 기관에서 확인하세요.")
 
 
+def benefit_label(doc, stage):
+    if doc in {"electricity", "gas"}:
+        return "할인받을 수 있나요?"
+    if stage == "opinion":
+        return "금액을 줄일 수 있나요?"
+    if doc == "health_insurance":
+        return "나눠 낼 수 있나요?"
+    return "나눠 내거나 미룰 수 있나요?"
+
+
 def result(r, stage, sample):
     v = r.values
-    doc = v["doc_type"]
-    left = (dt.date.fromisoformat(v["due_date"]) - today).days
+    doc, amount, due = v["doc_type"], v["amount"], v["due_date"]
+    left = (dt.date.fromisoformat(due) - today).days
     info = guidance.guide(doc, stage, left)
-    when = "오늘까지" if left == 0 else f"{abs(left)}일 " + ("지남" if left < 0 else "남음")
-    st.subheader("오늘 할 일")
-    st.html(f'<div class="ch-next"><strong>{html.escape(info["headline"])}</strong>{html.escape(info["action"])}</div>')
-    summary = f"{DOC_TYPES[doc]} · 고지서 금액 {v['amount']:,}원 · {STAGE_LABELS[stage]} {v['due_date']} · {when}"
-    large(summary)
-    if not sample and v["phone"]:
-        st.text("문서에 적힌 문의 번호 (진위 미확인)  " + v["phone"])
-    details(r, sample, stage)
-    assistance(info, summary + ". " + info["headline"] + " " + info["action"],
-               doc, stage, v["amount"], v["due_date"])
-    with st.expander("감면·분할납부가 가능한지 확인하기", key=f"options-{ss.serial}"):
+    st.html(ui.summary(DOC_TYPES[doc], amount, due, stage, left, practice=bool(sample)))
+    summary = f"{DOC_TYPES[doc]}. 고지서 금액 {amount:,}원. {STAGE_LABELS[stage]}은 {ui.date_text(due)}."
+    listen(info, summary + " " + info["headline"] + " " + info["action"], doc, stage, amount, due)
+    # 기한에 대한 설명은 숫자와 함께, 행동은 한 가지부터 읽을 수 있게 보여 준다.
+    action = info["action"]
+    if left < 0 and stage == "payment":
+        action = "이미 냈는지 먼저 확인하세요. " + action
+    elif left == 0:
+        action = "오늘 마감 시간을 먼저 확인하세요. " + action
+    st.html(f'<div class="ch-next"><strong>오늘 할 일</strong>{html.escape(action)}</div>')
+    if stage == "opinion" and left >= 0:
+        st.warning("감경된 금액을 내면 의견 제출이나 이의 제기를 할 수 없어요. 내용이 다르면 내기 전에 먼저 확인하세요.")
+    with st.expander(benefit_label(doc, stage), icon=":material/savings:", key=f"options-{ss.serial}"):
         benefits(v, stage)
-    st.subheader("다음에 챙길 일")
-    if sample:
-        step = st.selectbox("신청 기록 연습", ["신청 예정", "신청함", "적용 확인", "다시 확인 필요"], key="practice")
-        if step in ("신청함", "다시 확인 필요"):
-            st.info("다음 청구서에서 할인 항목을 찾거나 기관에 처리 결과를 물어보세요.")
-        st.caption("연습 내용은 저장하지 않아요. 실제 사진에서는 달력에 넣거나 가족과 기한을 공유할 수 있어요.")
-    else:
-        save_choice(conn, hh, r, stage, today)
+    ask_for_help(info, doc, v.get("phone"))
+    with st.expander("기한을 기억해 주세요", icon=":material/calendar_month:", key=f"remember-{ss.serial}"):
+        if sample:
+            st.caption("연습 화면에서는 저장하지 않아요. 실제 사진에서는 내 달력에 넣거나 우리 집 목록에 저장할 수 있어요.")
+            step = st.selectbox("신청 기록 연습", ["신청 예정", "신청함", "적용 확인", "다시 확인 필요"], key="practice")
+            if step in ("신청함", "다시 확인 필요"):
+                st.info("다음 청구서에서 할인 항목을 찾거나 기관에 처리 결과를 물어보세요.")
+        else:
+            save_choice(conn, hh, r, stage, today)
+    with st.expander("자세히 알아보기", icon=":material/info:", key=f"details-{ss.serial}"):
+        st.write(info["lesson"])
+        details(r, sample, stage)
 
 
-st.title("📮 챙김")
+home = not any(ss.get(k) for k in ("camera", "reading", "error"))
+st.html(ui.brand(home))
 anchor = st.empty()
 if ss.pop("to_top", False):
-    # 이전 단계 버튼의 스크롤 위치에 머물러 핵심 안내를 놓치지 않도록 한다.
     anchor.html("""<script>requestAnimationFrame(() => {
         document.querySelector('main h1')?.scrollIntoView({block:'start', behavior:'instant'});
     });</script>""", unsafe_allow_javascript=True)
-if not ss.get("reading"):
-    st.write("고지서가 무슨 뜻인지, 언제까지 무엇을 하면 되는지 살펴보세요.")
 if token and hh is None:
     st.warning("우리 집 주소를 확인하지 못했어요. 기존 목록을 찾으려면 저장한 주소를 확인하세요.")
 if not ss.get("reading") and not ss.get("error"):
     open_document()
 else:
     sample = ss.get("sample")
-    if sample:
-        st.caption("가상 고지서로 연습 중이에요. 실제 목록에는 저장되지 않아요.")
     if ss.get("error"):
         st.error(ss.error)
     else:
@@ -309,8 +341,17 @@ else:
         if ss.get("confirmed") and stage != "unknown" and reading.ok and reading.supported:
             result(reading, stage, sample)
         else:
+            if sample:
+                st.caption("연습용 고지서예요. 저장되지 않아요.")
             verify(reading, stage, sample)
-    st.button("이 화면 지우고 다시 시작하기", on_click=clear_document, key="reset", width="stretch")
-if not ss.get("sample"):
-    family_list(conn, hh, today)
-st.caption("챙김은 납부하거나 신청서를 제출하지 않아요. 법률 자문이나 납부 확인서로 사용할 수 없어요.")
+    st.button("다시 시작하기" if ss.get("confirmed") else "돌아가서 다시 고르기",
+              on_click=clear_document, key="reset", icon=":material/restart_alt:", width="stretch")
+if home or (hh and not ss.get("sample") and ss.get("confirmed")):
+    with st.expander("우리 집 기한 보기", icon=":material/event_note:", key=f"family-{bool(ss.get('saved_id'))}",
+                     expanded=bool(ss.get("saved_id"))):
+        family_list(conn, hh, today)
+if home:
+    st.html('<div class="ch-footer">전기요금, 도시가스요금, 건강보험료, 지방세와 과태료 고지서를 읽어요.<br>'
+            '사진은 AWS Bedrock으로 보내며 챙김에 저장하지 않아요.</div>')
+else:
+    st.caption("챙김은 납부나 신청을 대신하지 않아요. 정확한 내용은 발급 기관에 확인하세요.")
