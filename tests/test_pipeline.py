@@ -20,7 +20,8 @@ FULL = ("과태료 부과 사전통지서\n성명 홍길동\n주민등록번호 
 A_JSON = {"doc_type": "fine", "title": "과태료 부과 사전통지서", "issuer": "가상시 경찰서장", "amount_text": "40,000원",
           "deadline_text": "2026. 12. 30.", "deadline_kind": "의견제출 기한", "pay_to": "가상은행 000-0000-0000-00",
           "phone": "02-123-4567", "reduction_notes": [], "full_text": FULL}
-B_TEXT = "금액: 4만 원\n기한: 2026-12-30\n전화: (02) 123-4567\n종류: 과태료"
+B_TEXT = ("제목: 과태료 부과 사전통지서\n금액: 4만 원\n기한: 2026-12-30\n기한종류: 의견 제출 기한\n"
+          "전화: (02) 123-4567\n종류: 과태료")
 
 
 class FakeClient:
@@ -47,6 +48,7 @@ def png_bytes(size=(400, 300), fmt="PNG", exif=None):
 def test_same_values_in_different_notation_match():
     r = read_notice(png_bytes(), FakeClient())
     assert r.ok and r.supported and r.mismatches == []
+    assert pipeline.stage_of(r) == "opinion"
     assert r.values == {"amount": 40000, "due_date": "2026-12-30", "phone": "021234567", "doc_type": "fine"}
 
 
@@ -88,7 +90,7 @@ def test_pii_masked_in_reading():
 def test_parse_b_and_key_values():
     b = parse_b("금액: 4만2천원\n기한: 12월 30일\n전화: 없음\n종류: 지방세")
     assert b == {"title": None, "amount_text": "4만2천원", "deadline_text": "12월 30일", "phone": None,
-                 "doc_type": "local_tax"}
+                 "doc_type": "local_tax", "deadline_kind": None}
     assert key_values(b, 2026) == {"amount": 42000, "due_date": "2026-12-30", "phone": None, "doc_type": "local_tax"}
 
 
@@ -238,11 +240,14 @@ def test_read_error_message_does_not_blame_photo_for_aws_errors():
 
 
 def test_every_example_file_exists_and_is_marked_sample():
-    import ast, pathlib
-    src = pathlib.Path(__file__).resolve().parents[1] / "app.py"
-    tree = ast.parse(src.read_text(encoding="utf-8"))
-    ex = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "EXAMPLES")
-    files = [t.elts[2].value for t in ex.value.elts]
-    assert len(files) == 8 and len(set(files)) == 8
-    for f in files:
-        assert (src.parent / "samples" / f).exists()
+    from examples import DIGESTS, ROOT, SAMPLES, example_reading
+
+    stages = {
+        "fine-01.png": "opinion", "fine-02.png": "payment", "local-01.png": "payment",
+        "local-02.png": "payment", "health-01.png": "payment", "elec-01.png": "payment",
+        "gas-01.png": "payment", "court-01.png": "unknown",
+    }
+    assert set(SAMPLES) == set(stages) == set(DIGESTS.values())
+    for filename, stage in stages.items():
+        assert (ROOT / filename).is_file()
+        assert pipeline.stage_of(example_reading(filename)) == stage

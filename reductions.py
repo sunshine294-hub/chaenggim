@@ -19,6 +19,8 @@
 """
 from __future__ import annotations
 
+import datetime as dt
+
 # 화면에 보이는 질문(체크박스). 키는 규칙에서 쓴다.
 CONDITIONS: dict[str, str] = {
     "livelihood": "기초생활수급자 (생계·의료급여)",
@@ -61,16 +63,16 @@ def _won(n: int) -> str:
     return f"{n:,}원"
 
 
-def _fine(c: set[str], amount: int | None) -> list[dict]:
+def _opinion_reductions(c: set[str], amount: int | None) -> list[dict]:
     out = [{
         "name": "자진납부 감경 (최대 20%)",
         "applies": True,
-        "why": "사전통지서의 의견제출 기한 안에 스스로 내면 누구나",
-        "how": "의견제출 기한 안에 감경된 금액을 납부. 감경액을 내면 절차가 끝나 의견제출·이의제기를 할 수 없음",
+        "why": "의견제출 기한 안에 자진납부할 때 기관이 감경할 수 있어요. 아래 예시는 최대 비율을 적용한 계산이에요.",
+        "how": "정확한 금액과 납부 방법을 발급 기관에 먼저 확인하세요. 감경액을 내면 절차가 끝나 의견제출·이의제기를 할 수 없음",
         "law": "질서위반행위규제법 제18조, 시행령 제5조·제3조①5의2호",
         "amount": f"약 {_won(amount - amount * 20 // 100)}" if amount else None,
         "steps": [
-            ("어디에", "따로 신청하지 않아요. 사전통지서에 적힌 납부 방법(가상계좌 등)으로 감경된 금액을 내면 돼요."),
+            ("어디에", "사전통지서를 보낸 기관에 문의하세요. 예상액만 보고 납부하지 마세요."),
             ("언제까지", "사전통지서에 적힌 의견제출 기한 안."),
             ("그다음", "내는 순간 절차가 끝나 의견제출·이의제기를 할 수 없어요. 억울하거나 50% 감경 대상이면 내기 전에 먼저 의견을 내세요."),
         ],
@@ -95,6 +97,18 @@ def _fine(c: set[str], amount: int | None) -> list[dict]:
                           "증명서를 낸 뒤 기관이 알려 주는 금액으로 내세요."),
             ],
         })
+    return out
+
+
+def _fine(c: set[str], amount: int | None, stage: str, due_date: str | None, today: dt.date) -> list[dict]:
+    out = []
+    if stage == "opinion" and isinstance(due_date, str):
+        try:
+            due = dt.date.fromisoformat(due_date)
+        except ValueError:
+            due = None
+        if due is not None and due.isoformat() == due_date and today <= due:
+            out = _opinion_reductions(c, amount)
     split = {"recipient", "near_poor", "single_parent", "disabled", "sole_earner", "disaster",
              "treatment_1m", "rehab", "unemployed"} & c
     if split:
@@ -261,22 +275,27 @@ def _gas(c: set[str], amount: int | None) -> list[dict]:
     }]
 
 
-_RULES = {"fine": _fine, "local_tax": _local_tax, "health_insurance": _health,
+_RULES = {"local_tax": _local_tax, "health_insurance": _health,
           "electricity": _electricity, "gas": _gas}
 
 
-def check(doc_type: str, conditions: list[str] | set[str], amount: int | None = None) -> list[dict]:
+def check(doc_type: str, conditions: list[str] | set[str], amount: int | None = None, *,
+          stage: str = "unknown", due_date: str | None = None, today: dt.date | None = None) -> list[dict]:
     """해당할 수 있는 제도 목록. 알 수 없는 조건 키는 무시한다."""
-    if doc_type not in _RULES:
+    if doc_type != "fine" and doc_type not in _RULES:
         return []
     c = _expand({k for k in conditions if k in CONDITIONS})
-    return _RULES[doc_type](c, amount if amount and amount > 0 else None)
+    amount = amount if amount and amount > 0 else None
+    if doc_type == "fine":
+        return _fine(c, amount, stage, due_date, today or dt.date.today())
+    return _RULES[doc_type](c, amount)
 
 
-def check_text(doc_type: str, conditions: list[str] | set[str], amount: int | None = None) -> str:
-    items = check(doc_type, conditions, amount)
+def check_text(doc_type: str, conditions: list[str] | set[str], amount: int | None = None, *,
+               stage: str = "unknown", due_date: str | None = None, today: dt.date | None = None) -> str:
+    items = check(doc_type, conditions, amount, stage=stage, due_date=due_date, today=today)
     if not items:
-        return "고른 상황으로는 이 고지서에서 받을 수 있는 감면·감경 제도를 찾지 못했어요. 기한 안에 내는 것이 가장 덜 내는 방법이에요."
+        return "지금 정보로 안내할 수 있는 제도를 찾지 못했어요. 고지서를 보낸 기관에 가능한 절차와 기한을 확인해 주세요."
     lines = []
     for it in items:
         mark = "ℹ️" if it["applies"] is None else ("✅" if it["applies"] else "⛔")

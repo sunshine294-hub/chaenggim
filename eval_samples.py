@@ -1,4 +1,4 @@
-"""샘플 고지서 6장으로 판독·해설 정확도를 잰다 (실제 Bedrock 호출, 장당 약 $0.005~0.04).
+"""샘플 고지서 8장으로 판독·해설 정확도를 잰다 (실제 Bedrock 호출, 비용 발생).
 
 사용: python eval_samples.py                 # 판독만 (깨끗한 이미지)
       python eval_samples.py --explain       # 해설까지 (숫자 검사 차단·포기 횟수 포함)
@@ -28,7 +28,7 @@ EXPECTED = {
     "gas-01.png": {"doc_type": "gas", "amount": 67749, "due_date": "2026-12-31", "phone": "15440000"},
     "court-01.png": {"doc_type": "other"},  # 지원하지 않는 문서: 설명하지 않아야 한다
 }
-FIELDS = ["doc_type", "amount", "due_date", "phone"]
+EXPECTED_STAGE = {"fine-01.png": "opinion", "court-01.png": "unknown"}
 
 
 def main(explain: bool, photo: str | None = None) -> int:
@@ -45,10 +45,12 @@ def main(explain: bool, photo: str | None = None) -> int:
         r = pipeline.read_notice(pipeline.normalize_image(raw), client)
         secs = time.time() - t
         checks = {k: r.values.get(k) == exp[k] for k in exp}
+        stage = pipeline.stage_of(r)
+        checks["stage"] = stage == EXPECTED_STAGE.get(name, "payment")
         correct += sum(checks.values())
         total += len(checks)
         refused_ok = (exp["doc_type"] == "other") == (not r.supported)
-        row = {"name": name, "values": r.values, "checks": checks, "mismatches": r.mismatches,
+        row = {"name": name, "values": r.values, "stage": stage, "checks": checks, "mismatches": r.mismatches,
                "ok": r.ok, "refused_ok": refused_ok, "secs": secs}
         if explain and r.supported and r.ok:
             t = time.time()
@@ -67,15 +69,16 @@ def main(explain: bool, photo: str | None = None) -> int:
     out.parent.mkdir(exist_ok=True)
     cond = f", 휴대폰 사진 조건 '{photo}' (photo_sim.py)" if photo else ""
     md = [f"# 샘플 평가 결과 ({dt.datetime.now():%Y-%m-%d %H:%M}, 모델 {pipeline.MODEL}{cond})", "",
-          f"항목 정확도: **{correct}/{total}** (종류·금액·기한·전화, 법원 문서는 종류만)", "",
-          "| 샘플 | 종류 | 금액 | 기한 | 전화 | 2회 판독 불일치 | 지원 판단 | 판독 초 |" + (" 해설 4줄 | 숫자 차단 | 포기 | 남은 미근거 숫자 |" if explain else ""),
-          "|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if explain else "")]
+          f"항목 정확도: **{correct}/{total}** (종류·금액·기한·전화·기한 종류, 법원 문서는 종류·기한 종류만)", "",
+          "| 샘플 | 종류 | 금액 | 기한 | 전화 | 기한 종류 | 2회 판독 불일치 | 지원 판단 | 판독 초 |" + (" 해설 4줄 | 숫자 차단 | 포기 | 남은 미근거 숫자 |" if explain else ""),
+          "|---|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if explain else "")]
     mark = lambda c: "—" if c is None else ("✅" if c else "❌")  # noqa: E731
     for r in rows:
         c = r["checks"]
         line = (f"| {r['name']} | {mark(c.get('doc_type'))} {r['values']['doc_type']} | {mark(c.get('amount'))} "
                 f"{r['values']['amount']} | {mark(c.get('due_date'))} {r['values']['due_date']} | "
-                f"{mark(c.get('phone'))} {r['values']['phone']} | {', '.join(r['mismatches']) or '없음'} | "
+                f"{mark(c.get('phone'))} {r['values']['phone']} | {mark(c['stage'])} {r['stage']} | "
+                f"{', '.join(r['mismatches']) or '없음'} | "
                 f"{'✅' if r['refused_ok'] else '❌'} | {r['secs']:.1f} |")
         if explain:
             if "lines" in r:
@@ -92,7 +95,7 @@ def main(explain: bool, photo: str | None = None) -> int:
                 md += [f"> 훅이 막은 이유: {why}" for why in r.get("block_reasons", [])] + ([""] if r.get("block_reasons") else [])
     out.write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md[:3]))
-    return 0 if correct == total and all(r["refused_ok"] for r in rows) else 1
+    return 0 if correct == total and all(r["refused_ok"] and not r["mismatches"] for r in rows) else 1
 
 
 if __name__ == "__main__":

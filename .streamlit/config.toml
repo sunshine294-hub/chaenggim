@@ -13,3 +13,7 @@ toolbarMode = "minimal"
 
 [theme]
 base = "light"
+primaryColor = "#146051"
+textColor = "#172E2A"
+secondaryBackgroundColor = "#EFF4EF"
+baseFontSize = 18

@@ -1,9 +1,10 @@
-"""챙김 MCP 서버(notice): Claude가 쓰는 도구 3개와, 앱이 직접 쓰는 기한 DB 함수.
+"""챙김 MCP 서버(notice): Claude가 쓰는 도구 4개와, 앱이 직접 쓰는 기한 DB 함수.
 
 Claude에게 열린 도구 (mcp__notice__*)
 - retrieve(query)            : Bedrock Knowledge Base에서 법령·감경 안내 문단 검색
 - estimate_penalty(...)      : 과태료·지방세·건강보험료를 늦게 낼 때 금액을 코드로 계산
-- list_deadlines()           : 이 가구의 기한 목록(읽기 전용)
+- check_reductions(...)      : 가족 상황과 기한 종류로 감면·감경 안내
+- list_household_deadlines() : 이 가구의 기한 목록(읽기 전용)
 
 기한 추가·납부 표시는 MCP 도구로 열지 않는다. 사용자가 "사진과 같아요"를 누른 뒤에만
 앱이 add_deadline을 직접 부른다(R2). 가구는 Claude가 고르지 못하게 환경변수
@@ -28,6 +29,7 @@ import os
 import re
 import secrets
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from mcp.server import MCPServer
@@ -172,14 +174,38 @@ CREATE TABLE IF NOT EXISTS deadlines (
 CREATE INDEX IF NOT EXISTS idx_deadlines_hh ON deadlines(household_id, due_date);
 """
 
+STAGE_LABELS = {"unknown": "기한 종류 미확인", "opinion": "의견 제출 기한", "payment": "납부 기한"}
+PROGRESS_LABELS = {"none": "기록 없음", "planned": "신청 예정", "applied": "신청함",
+                   "confirmed": "적용 확인", "recheck": "다시 확인 필요"}
+
+# 이전 DB의 납부 이력과 제목을 보존한다. 제목만 보고 기한의 성격을 추정하지 않는다.
+_EXTRA_COLUMNS = {
+    "stage": "TEXT NOT NULL DEFAULT 'unknown' CHECK (stage IN ('unknown','opinion','payment'))",
+    "share_amount": "INTEGER NOT NULL DEFAULT 1 CHECK (share_amount IN (0,1))",
+    "completed_at": "TEXT",
+    "progress": "TEXT NOT NULL DEFAULT 'none' CHECK (progress IN ('none','planned','applied','confirmed','recheck'))",
+    "verified_saving": """INTEGER CHECK (verified_saving IS NULL OR
+        (typeof(verified_saving) = 'integer' AND verified_saving >= 0 AND progress = 'confirmed' AND share_amount = 1))""",
+}
+
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
     path = Path(path or os.environ.get("CHAENGGIM_DB") or DEFAULT_DB)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        # 앱과 매일 갱신 작업이 동시에 시작해도 한 번만 추가한다. 실패하면 DDL도 모두 취소한다.
+        with conn:
+            conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(deadlines)")}
+            for name, definition in _EXTRA_COLUMNS.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE deadlines ADD COLUMN {name} {definition}")
+    except sqlite3.Error:
+        conn.close()
+        raise
     return conn
 
 
@@ -201,17 +227,23 @@ def household_exists(conn, token: str | None) -> bool:
 
 
 def add_deadline(conn, household_id: str, doc_type: str, title: str, amount: int,
-                 due_date: str, phone: str | None = None) -> int:
+                 due_date: str, phone: str | None = None, *, stage: str = "unknown",
+                 share_amount: bool = True) -> int:
     if not household_exists(conn, household_id):
         raise ValueError("없는 가구입니다")
     if doc_type not in DOC_TYPES and doc_type != "other":
         raise ValueError(f"알 수 없는 종류: {doc_type}")
-    dt.date.fromisoformat(due_date)
+    if stage not in STAGE_LABELS or not isinstance(share_amount, bool):
+        raise ValueError("기한 종류나 공유 설정이 올바르지 않습니다.")
+    due_date = dt.date.fromisoformat(due_date).isoformat()
+    if not share_amount:
+        # 원문 제목이나 문의 번호에도 개인정보가 있을 수 있으므로 SQL 실행 전에 제외한다.
+        title, amount, phone = DOC_TYPES.get(doc_type, "기타 고지서"), 0, None
     with conn:
         cur = conn.execute(
-            "INSERT INTO deadlines(household_id, doc_type, title, amount, due_date, phone, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (household_id, doc_type, title, int(amount), due_date, phone, _now()))
+            "INSERT INTO deadlines(household_id, doc_type, title, amount, due_date, phone, created_at, stage, share_amount)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (household_id, doc_type, title, int(amount), due_date, phone, _now(), stage, share_amount))
     return cur.lastrowid
 
 
@@ -231,23 +263,68 @@ def alert_level(days_left: int, status: str) -> str | None:
 def list_deadlines(conn, household_id: str, today: dt.date | None = None) -> list[dict]:
     today = today or dt.date.today()
     rows = conn.execute(
-        "SELECT * FROM deadlines WHERE household_id = ? ORDER BY status = 'paid', due_date, id",
+        "SELECT * FROM deadlines WHERE household_id = ? "
+        "ORDER BY (status = 'paid' OR completed_at IS NOT NULL), due_date, id",
         (household_id,)).fetchall()
     out = []
     for r in rows:
         d = dict(r)
+        d["share_amount"] = bool(r["share_amount"])
+        if not d["share_amount"]:
+            d["amount"] = d["phone"] = d["verified_saving"] = None
+            d["title"] = DOC_TYPES.get(r["doc_type"], "기타 고지서")
+        d["completed"] = r["status"] == "paid" or r["completed_at"] is not None
         d["days_left"] = (dt.date.fromisoformat(r["due_date"]) - today).days
-        d["alert"] = alert_level(d["days_left"], r["status"])
+        d["alert"] = None if d["completed"] else alert_level(d["days_left"], r["status"])
         out.append(d)
     return out
 
 
 def mark_paid(conn, household_id: str, deadline_id: int) -> bool:
-    """이 가구의 항목일 때만 납부 표시. 다른 가구 id면 False."""
+    """이전 버전의 명시적 납부 표시. 의견 제출은 납부로 처리하지 않는다."""
     with conn:
         cur = conn.execute(
-            "UPDATE deadlines SET status = 'paid', paid_at = ? WHERE id = ? AND household_id = ?",
+            "UPDATE deadlines SET status = 'paid', paid_at = COALESCE(paid_at, ?), completed_at = NULL "
+            "WHERE id = ? AND household_id = ? AND stage != 'opinion'",
             (_now(), deadline_id, household_id))
+    return cur.rowcount == 1
+
+
+def set_completed(conn, household_id: str, deadline_id: int, done: bool) -> bool:
+    """기한 처리와 감면 신청 기록은 별개다. 납부를 뜻하지 않는 완료는 completed_at에 기록한다."""
+    if not isinstance(done, bool):
+        raise ValueError("처리 여부가 올바르지 않습니다.")
+    with conn:
+        if done:
+            cur = conn.execute(
+                """UPDATE deadlines SET
+                    status = CASE WHEN stage = 'payment' OR status = 'paid' THEN 'paid' ELSE 'open' END,
+                    paid_at = CASE WHEN stage = 'payment' OR status = 'paid' THEN COALESCE(paid_at, :now) END,
+                    completed_at = CASE WHEN stage != 'payment' AND status != 'paid' THEN COALESCE(completed_at, :now) END
+                WHERE id = :id AND household_id = :hh""",
+                {"now": _now(), "id": deadline_id, "hh": household_id})
+        else:
+            cur = conn.execute(
+                "UPDATE deadlines SET status = CASE WHEN due_date < ? THEN 'overdue' ELSE 'open' END, "
+                "paid_at = NULL, completed_at = NULL WHERE id = ? AND household_id = ?",
+                (dt.date.today().isoformat(), deadline_id, household_id))
+    return cur.rowcount == 1
+
+
+def set_progress(conn, household_id: str, deadline_id: int, progress: str,
+                 verified_saving: int | None = None) -> bool:
+    """사용자가 직접 확인한 적용액만 선택적으로 기록한다. 확인을 취소하면 금액도 지운다."""
+    if progress not in PROGRESS_LABELS:
+        raise ValueError("신청 상태가 올바르지 않습니다.")
+    if verified_saving is not None and (
+        progress != "confirmed" or type(verified_saving) is not int or not 0 <= verified_saving <= 2**63 - 1
+    ):
+        raise ValueError("적용을 확인했을 때만 할인액을 0원 이상의 정수로 기록할 수 있습니다.")
+    with conn:
+        cur = conn.execute(
+            "UPDATE deadlines SET progress = ?, verified_saving = ? "
+            "WHERE id = ? AND household_id = ? AND (share_amount = 1 OR ? IS NULL)",
+            (progress, verified_saving, deadline_id, household_id, verified_saving))
     return cur.rowcount == 1
 
 
@@ -255,7 +332,8 @@ def refresh_overdue(conn, today: dt.date | None = None) -> int:
     """매일 cron: 기한이 지난 미납 항목을 overdue로. 바뀐 개수를 돌려준다."""
     today = today or dt.date.today()
     with conn:
-        cur = conn.execute("UPDATE deadlines SET status = 'overdue' WHERE status = 'open' AND due_date < ?",
+        cur = conn.execute("UPDATE deadlines SET status = 'overdue' "
+                           "WHERE status = 'open' AND completed_at IS NULL AND due_date < ?",
                            (today.isoformat(),))
     return cur.rowcount
 
@@ -313,9 +391,11 @@ def estimate_penalty(doc_type: str, amount: int, due_date: str, pay_date: str | 
 
 
 @mcp.tool(title="가족 상황으로 감면·감경 판별", annotations=READ_ONLY)
-def check_reductions(doc_type: str, conditions: list[str], amount: int | None = None) -> str:
+def check_reductions(doc_type: str, conditions: list[str], amount: int | None = None,
+                     stage: str = "unknown", due_date: str | None = None) -> str:
     """가족 상황(conditions)으로 이 고지서에서 받을 수 있는 감면·감경·분할납부를 조문 근거와 함께 돌려준다.
     doc_type: fine | local_tax | health_insurance | electricity | gas.
+    stage: opinion(의견 제출) | payment(납부) | unknown(종류 미확인). due_date: 확인한 기한 YYYY-MM-DD.
     conditions: reductions.CONDITIONS의 키 목록(예: ["livelihood", "three_kids"]). 금액은 이 결과에 있는 숫자만 쓸 것."""
     from reductions import CONDITIONS, check_text
 
@@ -324,23 +404,41 @@ def check_reductions(doc_type: str, conditions: list[str], amount: int | None = 
     unknown = [c for c in conditions if c not in CONDITIONS]
     if unknown:
         raise ToolError(f"알 수 없는 조건: {unknown}. 가능한 조건: {list(CONDITIONS)}")
-    return check_text(doc_type, conditions, amount)
+    if stage not in STAGE_LABELS:
+        raise ToolError("기한 종류를 확인해 주세요.")
+    if due_date is not None:
+        try:
+            due_date = dt.date.fromisoformat(due_date).isoformat()
+        except ValueError as e:
+            raise ToolError("기한은 YYYY-MM-DD 형식으로 입력해 주세요.") from e
+    return check_text(doc_type, conditions, amount, stage=stage, due_date=due_date)
 
 
 @mcp.tool(title="우리 집 기한 목록", annotations=READ_ONLY)
 def list_household_deadlines() -> str:
     """이 가구에 저장된 고지서 기한 목록(남은 날, 상태)을 돌려준다."""
     hh = os.environ.get("CHAENGGIM_HOUSEHOLD")
-    conn = connect()
-    if not household_exists(conn, hh):
-        raise ToolError("가구 정보가 없습니다.")
-    rows = list_deadlines(conn, hh)
+    with closing(connect()) as conn:
+        if not household_exists(conn, hh):
+            raise ToolError("가구 정보가 없습니다.")
+        rows = list_deadlines(conn, hh)
     if not rows:
         return "저장된 기한이 없습니다."
-    status = {"open": "안 냄", "paid": "냄", "overdue": "기한 지남"}
-    return "\n".join(f"- {r['title']} {won(r['amount'])}, 기한 {r['due_date']} "
-                     f"({'D' + format(-r['days_left'], '+d') if r['days_left'] else '오늘'}), {status[r['status']]}"
-                     for r in rows)
+    lines = []
+    for r in rows:
+        amount = won(r["amount"]) if r["amount"] is not None else "금액 비공개"
+        if r["completed"]:
+            status = "납부 완료" if r["status"] == "paid" else (
+                "의견 제출 완료" if r["stage"] == "opinion" else "처리 완료")
+        else:
+            status = "기한 지남" if r["days_left"] < 0 else ("오늘까지" if not r["days_left"] else f"D-{r['days_left']}")
+        line = f"- {r['title']} {amount}, {STAGE_LABELS[r['stage']]} {r['due_date']}, {status}"
+        if r["progress"] != "none":
+            line += f", 감면 {PROGRESS_LABELS[r['progress']]}"
+        if r["verified_saving"] is not None:
+            line += f" (사용자가 확인한 할인액 {won(r['verified_saving'])})"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

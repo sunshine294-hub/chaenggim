@@ -17,12 +17,15 @@ description: 감경 점검 — 고지서(과태료·지방세·건강보험료·
    - 화재·풍수해·도난 등 재난 피해를 입었나
    - 다른 과태료를 체납 중인가(50% 감경 제외 사유)
    - 건강보험료를 3회 이상 밀렸나
-3. 답을 모으면 mcp__notice__check_reductions(doc_type, conditions, amount)로 판별한다(규칙 표라 결과가 항상 같다).
+3. 답을 모으면 mcp__notice__check_reductions(doc_type, conditions, amount, stage, due_date)로 판별한다.
+   사전통지서의 의견제출 기한은 opinion, 부과 고지서의 납부기한은 payment, 불명확하면 unknown을 사용한다.
+   due_date에는 확인한 YYYY-MM-DD만 전달한다. 확인하지 못하면 생략하고 가능한 절차는 기관에 문의하도록 안내한다.
    conditions 키: livelihood, housing_edu, near_poor, single_parent, disabled_severe, disabled, merit, merit518,
    independence, minor, three_kids, big_family, newborn, life_support, sole_earner, unemployed, rehab,
    treatment_1m, treatment_6m, disaster, fine_arrears, health_arrears_3.
    필요하면 mcp__notice__retrieve로 근거 조문 원문을 더 찾는다. 찾은 조문에 없는 조건·비율은 쓰지 않는다.
-4. 금액이 필요하면 mcp__notice__estimate_penalty 결과의 숫자만 쓴다. 50% 감경과 자진납부 20% 감경은 함께 받을 수 있지만
+4. 감경액은 check_reductions 결과에 있을 때만 예상액으로 쓴다. 납부기한의 연체 계산에만 mcp__notice__estimate_penalty를 쓴다.
+   50% 감경과 자진납부 20% 감경은 함께 받을 수 있지만
    (시행령 제2조의2②) 50% 감경은 행정청이 범위 안에서 정하므로, 겹쳐 받을 때의 최종 금액은 계산하지 말고 기관에 확인하라고 쓴다.
 5. 해당하는 제도마다 check_reductions 결과의 신청 절차(어디에·무엇을 내나·언제까지·그다음)를 그대로 옮긴다.
    서류 이름·기한·횟수는 결과나 retrieve로 찾은 조문·정부24 안내에 있는 것만 쓰고, 없는 서류를 지어내지 않는다.

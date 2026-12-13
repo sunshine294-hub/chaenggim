@@ -3,33 +3,38 @@
 Value: protects=가족 상황으로 받을 수 있는 감면을 조문대로 알려 주는 것;
 fails_when=대상이 아닌데 해당한다고 하거나, 대상인데 빠뜨리거나, 한도·제외 사유를 틀릴 때.
 """
+import datetime as dt
+
 import pytest
 
 from reductions import CONDITIONS, RELEVANT, check, check_text
 
 
-def names(doc, conds, amount=None):
-    return [i["name"] for i in check(doc, conds, amount) if i["applies"]]
+OPEN = {"stage": "opinion", "due_date": "2026-12-30", "today": dt.date(2026, 12, 13)}
 
 
-def test_fine_everyone_gets_self_payment_reduction_with_objection_warning():
-    items = check("fine", [], 40000)
+def names(doc, conds, amount=None, **kwargs):
+    return [i["name"] for i in check(doc, conds, amount, **kwargs) if i["applies"]]
+
+
+def test_open_opinion_has_self_payment_reduction_with_objection_warning():
+    items = check("fine", [], 40000, **OPEN)
     assert [i["name"] for i in items] == ["자진납부 감경 (최대 20%)"]
     assert items[0]["amount"] == "약 32,000원" and "이의제기를 할 수 없음" in items[0]["how"]
 
 
 @pytest.mark.parametrize("cond", ["livelihood", "housing_edu", "single_parent", "disabled_severe", "merit", "minor"])
 def test_fine_half_reduction_targets_match_decree_2_2(cond):
-    assert "사회적 약자 감경 (50% 범위)" in names("fine", [cond], 40000)
+    assert "사회적 약자 감경 (50% 범위)" in names("fine", [cond], 40000, **OPEN)
 
 
 @pytest.mark.parametrize("cond", ["disabled", "merit518", "independence", "three_kids", "unemployed"])
 def test_fine_half_reduction_not_for_others(cond):
-    assert "사회적 약자 감경 (50% 범위)" not in names("fine", [cond], 40000)
+    assert "사회적 약자 감경 (50% 범위)" not in names("fine", [cond], 40000, **OPEN)
 
 
 def test_fine_arrears_blocks_half_reduction():
-    items = check("fine", ["livelihood", "fine_arrears"], 40000)
+    items = check("fine", ["livelihood", "fine_arrears"], 40000, **OPEN)
     half = next(i for i in items if i["name"].startswith("사회적 약자"))
     assert half["applies"] is False and half["amount"] is None and "체납" in half["why"]
 
@@ -82,7 +87,7 @@ def test_local_tax_and_health():
 def test_unknown_inputs_are_ignored_and_text_has_disclaimer():
     assert check("other", ["livelihood"]) == []
     assert check("gas", ["nope"]) == []
-    assert "판별" in check_text("fine", ["livelihood"], 40000)
+    assert "판별" in check_text("fine", ["livelihood"], 40000, **OPEN)
     assert "찾지 못했어요" in check_text("gas", [], 1000)
 
 
@@ -108,7 +113,7 @@ def test_every_applicable_item_has_application_steps():
              ("health_insurance", ["health_arrears_3"]), ("electricity", ["livelihood", "three_kids", "life_support"]),
              ("gas", ["near_poor"])]
     for doc, conds in cases:
-        for it in check(doc, conds, 50000):
+        for it in check(doc, conds, 50000, **(OPEN if doc == "fine" else {})):
             if it["applies"]:
                 labels = [l for l, _ in it["steps"]]
                 assert labels[0] == "어디에" and labels[-1] == "그다음", (doc, it["name"])
@@ -124,9 +129,9 @@ def test_steps_follow_official_rules():
     assert "별지 제31호서식" in dict(health["steps"])["무엇을 내나"] and "24회" in dict(health["steps"])["그다음"]
     split = [i for i in check("fine", ["unemployed"]) if i["name"].startswith("분할")][0]
     assert "별지 제1호서식" in dict(split["steps"])["무엇을 내나"] and "20일" in dict(split["steps"])["그다음"]
-    half = [i for i in check("fine", ["livelihood"]) if i["name"].startswith("사회적")][0]
+    half = [i for i in check("fine", ["livelihood"], **OPEN) if i["name"].startswith("사회적")][0]
     assert "의견제출 기한" in dict(half["steps"])["언제까지"]
-    assert check("fine", ["livelihood", "fine_arrears"])[1]["steps"] == []  # 체납 중이면 절차 안내 없음
+    assert check("fine", ["livelihood", "fine_arrears"], **OPEN)[1]["steps"] == []  # 체납 중이면 절차 안내 없음
     elec = check("electricity", ["life_support"])[0]
     assert "진단서" in dict(elec["steps"])["무엇을 내나"]
     assert "따로 낼 필요가 없어요" in dict(check("electricity", ["livelihood"])[0]["steps"])["무엇을 내나"]
