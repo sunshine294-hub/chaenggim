@@ -3,7 +3,7 @@
 ## 어떤 정보가 이동하나요?
 
 1. [기기 안에서 사진을 고르고](../privacy/index.html) [Tesseract.js](https://github.com/naptha/tesseract.js)로 분석합니다. 원본 파일, 촬영 정보, 파일명, 전체 인식 결과를 전송하지 않습니다. 앱의 OCR 엔진과 한국어 데이터는 챙김 서버에서 받습니다. 첫 실행 시 인터넷 연결이 필요합니다.
-2. [선택 규칙](../privacy/fields.js)은 제목, 납부할 금액, 기한에 해당하는 줄을 각각 하나씩 찾아 별도 캔버스로 복사합니다. 같은 종류가 여러 줄이면 자동 선택하지 않습니다. [민감한 항목](../privacy/rules.js)과 [코드 영역](../privacy/codes.js)에 해당하는 부분은 수동으로 영역을 다시 골라도 검은색으로 덮습니다. 탐지 결과가 완벽하지 않으므로 미리보기를 확인하고 필요하면 더 가려 주세요.
+2. [선택 규칙](../privacy/fields.js)은 제목, 납부할 금액, 기한에 해당하는 줄을 각각 하나씩 찾아 별도 캔버스로 복사합니다. [종이의 네 모서리](../privacy/paper.js)가 뚜렷할 때는 기울기를 보정하고, 그림자가 있는 사진은 인식용 사본의 대비를 조절합니다. 같은 종류가 여러 줄이면 자동 선택하지 않습니다. [민감한 항목](../privacy/rules.js)과 [코드 영역](../privacy/codes.js)에 해당하는 부분은 수동으로 영역을 다시 골라도 검은색으로 덮습니다. 탐지 결과가 완벽하지 않으므로 미리보기를 확인하고 필요하면 더 가려 주세요.
 3. [보내기 버튼](../privacy/capture.js)은 세 줄을 모두 고르고 확인란을 체크해야 활성화됩니다. 서버에는 미리보기 JPEG와 형식 버전, 확인 여부, 세션 확인용 값만 전달합니다. 동봉된 가상 문서 파일과 해시가 일치할 때는 연습용 파일명과 확인용 값만 전달합니다.
 4. [서버](../privacy_bridge.py)는 예기치 않은 필드와 잘못된 JPEG를 거절합니다. AWS Bedrock에는 미리보기로부터 만든 두 가지 판독용 이미지를 보냅니다. 추가 설명에는 정형화한 문서 종류·제목·금액·기한만 사용합니다. 브라우저가 보낸 픽셀에 개인정보가 남아 있는지를 서버가 보장할 수는 없습니다.
 5. 납부용 은행과 계좌번호 후보는 전기·도시가스 결과에서만 펼쳐 봅니다. 원본과 가린 부분을 별도로 비교할 수 있도록 해당 페이지의 브라우저 메모리에 원본이 남습니다. 표시된 번호나 원본은 1분 후 또는 다른 탭으로 이동하면 가려집니다. **다시 시작하기**로 촬영한 문서를 닫으세요.
@@ -17,7 +17,7 @@
 
 ## 검증과 구성
 
-- Python 화면 및 서버 테스트는 `python -B -m pytest -q -p no:cacheprovider`로 실행합니다. 브라우저 로직은 Node.js에서 `node --test tests/fields.test.cjs tests/rules.test.cjs tests/codes.test.cjs`로 실행합니다.
+- Python 화면 및 서버 테스트는 `python -B -m pytest -q -p no:cacheprovider`로 실행합니다. 브라우저 로직은 Node.js에서 `node --test tests/fields.test.cjs tests/rules.test.cjs tests/codes.test.cjs tests/paper.test.cjs`로 실행합니다.
 - 사용자 문서로 시험하지 않습니다. 개인정보가 있는 가상의 납부 전용계좌 문서와 자동이체 문서를 준비하고 동일한 가상 번호로 비교합니다. 미리보기에는 세 줄만 있고, 확인 전에는 전송되지 않으며, 결과에서 자동이체 번호는 납부 후보로 나타나지 않아야 합니다.
 - OCR은 정면으로 촬영한 선명한 문서에서 사용하세요. 기울기·반사·다단 편집·필기·한국어 이외의 글자·잘린 글씨로 인해 자동 가림과 계좌 인식이 실패할 수 있습니다. 모바일 메모리 부족이나 OCR 초기화 실패 시 원본을 대신 보내지 않습니다.
 - [로컬 실행 구성](https://github.com/naptha/tesseract.js/blob/master/docs/local-installation.md)을 따릅니다. `privacy/ocr`에는 npm의 `tesseract.js@6.0.1`, `tesseract.js-core@6.1.2`의 LSTM용 SIMD/기본 빌드와 `@tesseract.js-data/kor@1.0.0`의 `4.0.0_best_int/kor.traineddata.gz`를 포함합니다. [엔진 라이선스](../privacy/ocr/LICENSE-core.txt), [JS 라이선스](../privacy/ocr/LICENSE-tesseract.md) 및 번들 고지를 함께 배포합니다. [한국어 데이터 출처](https://github.com/tesseract-ocr/tessdata_fast).

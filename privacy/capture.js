@@ -3,7 +3,7 @@
 (() => {
  const $=id=>document.getElementById(id);
  const fields=NoticeFields, roles={title:"제목",amount:"금액",due:"기한"};
- const src=$('local'), preview=$('preview'), editor=$('editor');
+ const src=document.createElement('canvas'), original=$('local'), preview=$('preview'), editor=$('editor');
  const ctx=c=>c.getContext('2d');
  let args, worker, serial=0, sent=false, sample, recognized=null, accountBox=null;
  let selected={}, locks=[], covers=[], history=[], drag=null, previousHeight=0, hideTimer;
@@ -34,7 +34,7 @@
    serial++;
    if(worker){worker.terminate();worker=null;}
    conceal();
-   [src,preview,editor].forEach(release);
+   [src,original,preview,editor].forEach(release);
    selected={};locks=[];covers=[];history=[];recognized=accountBox=sample=drag=null;
    $('account').open=false;
    $('account').hidden=$('tools').hidden=$('review').hidden=$('cancel').hidden=true;
@@ -45,7 +45,7 @@
    $('pick').hidden=$('review').hidden=$('cancel').hidden=true;status('');
    release(preview);release(editor);history=[];locks=[];selected={};covers=[];
    if(args.phase==='error'|| !['electricity','gas'].includes(args.doc)){
-     release(src);recognized=accountBox=null;$('account').hidden=true;return;
+     release(src);release(original);recognized=accountBox=null;$('account').hidden=true;return;
    }
    if(args.phase!=='result')return;
    $('account').hidden=false;
@@ -80,9 +80,9 @@
      hideTimer=setTimeout(conceal,60000);
    }
  };
- function crop(output,box){
+ function crop(output,box,source=src){
    const w=box.x1-box.x0,h=box.y1-box.y0;output.width=w;output.height=h;
-   ctx(output).drawImage(src,box.x0,box.y0,w,h,0,0,w,h);
+   ctx(output).drawImage(source,box.x0,box.y0,w,h,0,0,w,h);
  }
  $('showAccount').onclick=()=>{
    const enable=$('accountData').hidden;
@@ -99,11 +99,11 @@
    return [Math.max(0,Math.min(c.width,Math.round((e.clientX-bounds.left)*c.width/bounds.width))),
            Math.max(0,Math.min(c.height,Math.round((e.clientY-bounds.top)*c.height/bounds.height)))];
  }
- src.onclick=e=>{
-   const [x,y]=point(e,src), w=Math.floor(src.width*.65), h=Math.floor(src.height*.12);
+ original.onclick=e=>{
+   const [x,y]=point(e,original), w=Math.floor(src.width*.65), h=Math.floor(src.height*.12);
    const x0=Math.max(0,Math.min(src.width-w,x-Math.floor(w/2)));
    const y0=Math.max(0,Math.min(src.height-h,y-Math.floor(h/2)));
-   crop($('zoom'),{x0,y0,x1:x0+w,y1:y0+h});$('zoom').hidden=false;
+   crop($('zoom'),{x0,y0,x1:x0+w,y1:y0+h},original);$('zoom').hidden=false;
  };
 
  // 원본을 직렬화하지 않는다. 세 줄을 별도 캔버스에 복사하고 가림 영역은 불투명하게 채운다.
@@ -228,6 +228,7 @@
      if(img.naturalWidth*img.naturalHeight>50000000||Math.min(img.naturalWidth,img.naturalHeight)<120)throw Error('size');
      src.width=Math.round(img.naturalWidth*scale);src.height=Math.round(img.naturalHeight*scale);
      ctx(src).fillStyle='white';ctx(src).fillRect(0,0,src.width,src.height);ctx(src).drawImage(img,0,0,src.width,src.height);
+     original.width=src.width;original.height=src.height;ctx(original).drawImage(src,0,0);
      if(crypto.subtle){
        const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),n=>n.toString(16).padStart(2,'0')).join('');
        if(ticket!==serial)return;
@@ -236,6 +237,8 @@
      status('내 기기에서 가릴 곳을 찾고 있어요. 처음에는 한국어 읽기 도구를 불러와요.');
      const copy=document.createElement('canvas');copy.width=src.width;copy.height=src.height;
      const pixels=ctx(src).getImageData(0,0,src.width,src.height);
+     NoticePaper.correct(pixels);
+     ctx(src).putImageData(pixels,0,0);
      const codes=NoticeCodes.detect(pixels);
      ctx(copy).putImageData(fields.prepare(pixels),0,0);
      const dir=new URL('./ocr/',location.href).href;
