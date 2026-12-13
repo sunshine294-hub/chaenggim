@@ -59,24 +59,8 @@ STYLE = """<style>
 .stMain .ch-compact {padding:0 0 .2rem}
 .stMain .ch-compact h1 {font-size:1.48rem;gap:.32rem}
 .ch-compact img {width:1.95rem}
-.ch-safe {font-size:.94rem;line-height:1.55;text-align:center;color:#445f56;word-break:keep-all;text-wrap:balance}
-.ch-safe strong {color:#23473e;font-size:1rem}
-.st-key-camera-start button,.st-key-confirm button {min-height:3.85rem}
-.st-key-camera-start button p,.st-key-confirm button p {font-size:1.24rem!important}
-.st-key-camera-start button [data-testid="stIconMaterial"] {font-size:1.5rem}
-.stMain [data-testid="stFileUploaderDropzone"] {
-  display:block;padding:0;border:0;background:none;width:100%;min-height:0}
-.stMain [data-testid="stFileUploaderDropzone"] button[data-testid="stBaseButton-secondary"]:not([aria-label^="Cancel"]) {
-  width:100%;min-height:3.8rem;background:white;color:var(--green);border:2px solid var(--green);
-  font-size:0;display:flex;align-items:center;justify-content:center;gap:.55rem}
-.stMain [data-testid="stFileUploaderDropzone"] button[data-testid="stBaseButton-secondary"]:hover {background:#eff8f4}
-.stMain [data-testid="stFileUploaderDropzone"] button[data-testid="stBaseButton-secondary"]:not([aria-label^="Cancel"])>*,
-.stMain [data-testid="stFileUploaderDropzoneInstructions"] {display:none}
-.stMain [data-testid="stFileUploaderDropzone"] button[data-testid="stBaseButton-secondary"]:not([aria-label^="Cancel"]):before {
-  content:"";width:1.35rem;height:1.35rem;background:center/contain no-repeat
-  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23126153' stroke-width='2' stroke-linejoin='round'%3E%3Crect x='2.5' y='3' width='19' height='18' rx='3'/%3E%3Ccircle cx='8' cy='9' r='1.5'/%3E%3Cpath d='m3 18 5-5 4 4 5-6 4 4'/%3E%3C/svg%3E")}
-.stMain [data-testid="stFileUploaderDropzone"] button[data-testid="stBaseButton-secondary"]:not([aria-label^="Cancel"]):after {
-  content:"사진 가져오기";font-size:1.23rem;font-weight:700}
+.st-key-confirm button {min-height:3.85rem}
+.st-key-confirm button p {font-size:1.24rem!important}
 .ch-line {font-size:1.21rem;line-height:1.55;word-break:keep-all;overflow-wrap:anywhere}
 .ch-summary {text-align:center; padding:.9rem .45rem 1.05rem;border-top:1px solid var(--line)}
 .stMain .ch-summary h2 {margin:0;padding:0;font-size:1.28rem;line-height:1.4}
@@ -104,16 +88,6 @@ STYLE = """<style>
  .stMain [data-testid="stExpander"] details>summary {padding:.55rem .65rem}
 }
 </style>"""
-
-# 접근성 도구에도 영어 기본 동작명 대신 화면에 보이는 한국어 이름을 전달한다.
-LABEL_UPLOAD = """<script>
-requestAnimationFrame(() => {
- const area = document.querySelector('[data-testid="stFileUploaderDropzone"]');
- area?.querySelector('button[data-testid="stBaseButton-secondary"]:not([aria-label])')?.setAttribute('aria-label','사진 가져오기');
- area?.querySelector('input[type=file]')?.setAttribute('aria-label','사진 가져오기');
-});
-</script>"""
-
 
 def brand(home: bool) -> str:
     first, second = SLOGAN.split(", ")

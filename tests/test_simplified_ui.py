@@ -1,14 +1,16 @@
 """첫 화면, 촬영 취소, 개인 안내를 외부 호출 없이 검사한다."""
 import datetime as dt
 import html
+from html.parser import HTMLParser
+from pathlib import Path
 import re
 
 import pytest
 
 import examples
 import pipeline
-from test_app_flow import app, click, count  # noqa: F401 - 임시 DB를 사용하는 공용 fixture
-from test_pipeline import png_bytes
+import privacy_bridge
+from test_app_flow import app, assert_no_activity, click, count, deliver, reviewed  # noqa: F401
 
 
 def html_text(at):
@@ -20,10 +22,29 @@ def html_text(at):
 
 def assert_home(at):
     assert "누군가에게부탁하지않아도,내삶의일을스스로챙길수있도록." in html_text(at)
-    assert not at.camera_input
-    assert "고지서 찍기" in at.button(key="camera-start").label
-    assert any("사진 가져오기" in uploader.label for uploader in at.file_uploader)
-    assert not any(panel.get("file_uploader") for panel in at.expander)
+    assert not at.camera_input and not at.file_uploader
+    nonce, phase, _ = privacy_bridge.capture.calls[-1]
+    assert nonce == at.session_state["upload_nonce"] and phase == "pick"
+
+
+def test_local_component_has_separate_camera_and_gallery_controls():
+    """정적 마크업만 검증한다. 기기 권한·브라우저의 JPEG 생성은 실기기 검증 대상이다."""
+    controls = {}
+
+    class Controls(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if tag in {"input", "button"} and fields.get("id"):
+                controls[fields["id"]] = fields
+
+    page = (Path(__file__).resolve().parents[1] / "privacy" / "index.html").read_text(encoding="utf-8")
+    Controls().feed(page)
+    assert controls["camera"]["type"] == controls["gallery"]["type"] == "file"
+    assert controls["camera"]["capture"] == "environment"
+    assert "capture" not in controls["gallery"]
+    assert controls["reviewed"]["type"] == "checkbox" and "checked" not in controls["reviewed"]
+    assert "disabled" in controls["send"]
+    assert "고지서 찍기" in page and "사진 가져오기" in page
 
 
 def test_home_starts_with_camera_off_and_secondary_sections_closed(app):
@@ -34,40 +55,74 @@ def test_home_starts_with_camera_off_and_secondary_sections_closed(app):
         assert not panel.proto.expanded and not panel.proto.default_expanded
 
 
-def test_start_and_cancel_camera_without_recording_or_using_quota(app):
+def test_cancel_in_browser_without_recording_or_using_quota(app):
     at, conn = app
-    assert not at.camera_input
-    click(at, "camera-start")
-    assert len(at.camera_input) == 1
-    click(at, "camera-back")
     assert_home(at)
-    assert count(conn) == count(conn, "households") == 0
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").fetchone():
-        assert count(conn, "usage") == 0
+    # 사용자가 로컬 이미지 선택을 취소하면 서버로 전송할 값이 없다.
+    deliver(at, None)
+    assert_home(at)
+    assert_no_activity(conn)
     assert "h" not in at.query_params
 
 
-def test_camera_photo_goes_through_confirmation_and_reset(app, monkeypatch):
+def test_reviewed_photo_is_read_once_across_confirmation_reruns_and_reset(app, monkeypatch):
     at, conn = app
     calls = []
 
     def read_photo(png):
         calls.append(png)
-        return examples.example_reading("elec-01.png")
+        reading = examples.example_reading("elec-01.png")
+        for fields in (reading.fields, reading.fields_b):
+            fields.update(title="전기요금 청구서 private-test-original", full_text="private-test-original")
+        reading.values["phone"] = reading.values_b["phone"] = "01000000000"
+        return reading
 
     monkeypatch.setattr(pipeline, "read_notice", read_photo)
-    click(at, "camera-start")
-    at.camera_input[0].set_value(("camera.jpg", png_bytes(fmt="JPEG"), "image/jpeg")).run()
-    assert not at.exception and not at.camera_input
+    payload = reviewed(at)
+    deliver(at, payload)
+    assert not at.camera_input and not at.file_uploader
     assert len(calls) == 1 and calls[0].startswith(b"\x89PNG")
+    assert privacy_bridge.capture.calls[-1][1:] == ("verify", "electricity")
+    stored = at.session_state["reading"]
+    assert "private-test-original" not in repr(stored) and "private-test-original" not in html_text(at)
+    assert stored.values["phone"] is None and stored.values_b["phone"] is None
     assert not any(button.key == "save" for button in at.button)
+    deliver(at, payload)
     click(at, "confirm")
+    deliver(at, payload)
+    assert privacy_bridge.capture.calls[-1][1:] == ("result", "electricity")
+    assert not at.camera_input and not at.file_uploader
     assert "48,620원" in html_text(at) and "납부기한" in html_text(at)
     assert "preview" not in at.session_state
     assert any(button.key == "save" for button in at.button)
     click(at, "reset")
     assert_home(at)
+    assert at.session_state["upload_nonce"] != payload["nonce"]
+    deliver(at, payload)
+    assert "reading" not in at.session_state and not any(b.key == "confirm" for b in at.button)
     assert len(calls) == 1 and count(conn) == count(conn, "households") == 0
+
+
+def test_failed_read_is_not_retried_by_rerun(app, monkeypatch):
+    at, conn = app
+    calls = []
+
+    def failed_read(_):
+        calls.append(True)
+        raise ValueError("private-test-original")
+
+    monkeypatch.setattr(pipeline, "read_notice", failed_read)
+    payload = reviewed(at)
+    deliver(at, payload)
+    assert at.error and privacy_bridge.capture.calls[-1][1] == "error"
+    assert all("private-test-original" not in e.value for e in at.error)
+    deliver(at, payload)
+    assert len(calls) == 1 and "reading" not in at.session_state
+    assert not at.file_uploader and not at.camera_input
+    click(at, "reset")
+    assert_home(at)
+    assert at.session_state["upload_nonce"] != payload["nonce"]
+    assert count(conn) == count(conn, "households") == 0
 
 
 @pytest.mark.parametrize("filename,meaning", [
@@ -81,8 +136,7 @@ def test_private_result_explains_deadline_before_sharing(app, monkeypatch, filen
     due = (today + dt.timedelta(days=17)).isoformat()
     reading.values["due_date"] = reading.values_b["due_date"] = due
     monkeypatch.setattr(pipeline, "read_notice", lambda _: reading)
-    at.file_uploader[0].set_value(("notice.png", png_bytes(), "image/png")).run()
-    assert not at.exception
+    deliver(at, reviewed(at))
     click(at, "confirm")
     summary = html_text(at)
     assert "40,000원" in summary and f"{meaning}기한" in summary

@@ -15,6 +15,7 @@ import mobile_voice
 import pipeline
 import reductions
 import presentation as ui
+import privacy_bridge
 from family import family_list, save_choice
 from notice_server import (DOC_TYPES, LAW, STAGE_LABELS, add_months, connect, household_exists,
                            penalty_added)
@@ -34,14 +35,16 @@ conn = connect()
 token = st.query_params.get("h")
 hh = token if household_exists(conn, token) else None
 ss.setdefault("serial", 0)
+ss.setdefault("upload_nonce", secrets.token_urlsafe(20))
 ss.setdefault("quota_id", secrets.token_urlsafe(16))
 
 
 def clear_document():
     for key in list(ss):
         if key in {"reading", "sample", "confirmed", "saved_id", "more", "include_amount",
-                   "error", "checked", "date-personal", "practice", "preview", "camera"} or key.startswith("cond-"):
+                   "error", "checked", "date-personal", "practice", "preview"} or key.startswith("cond-"):
             del ss[key]
+    ss.upload_nonce = secrets.token_urlsafe(20)
     ss.serial += 1
     ss.to_top = True
 
@@ -74,47 +77,42 @@ def read_upload(raw):
             return
         with st.spinner("사진을 두 번 읽고 금액과 기한의 뜻을 맞춰 보고 있어요."):
             try:
-                ss.reading = pipeline.read_notice(png)
+                ss.reading = private_reading(pipeline.read_notice(png))
                 ss.preview = png
             except Exception as exc:
                 ss.error = pipeline.read_error_message(exc)
 
 
-def open_camera():
-    ss.camera = True
-    ss.to_top = True
+def private_reading(r):
+    """단계 일치 여부를 먼저 판정하고 제목·숫자·기한 외 자유 텍스트는 세션에 남기지 않는다."""
+    stage = pipeline.stage_of(r)
+    title = privacy_bridge.safe_display_title(r.values["doc_type"], r.fields.get("title"))
+    kind = STAGE_LABELS[stage] if stage != "unknown" else ""
+    fields = dict(title=title, deadline_kind=kind)
+    def minimal(v):
+        return dict(doc_type=v.get("doc_type"), amount=v.get("amount"), due_date=v.get("due_date"), phone=None)
+    return pipeline.Reading(fields, minimal(r.values), minimal(r.values_b),
+                            list(r.mismatches), fields_b=fields.copy())
 
 
-def open_document():
-    if ss.get("camera"):
-        st.subheader("고지서 전체가 보이게 찍어 주세요")
-        st.write("이름과 주소, 주민번호, 계좌번호를 가리고 제목과 날짜는 잘 보이게 해 주세요.")
-        st.caption("촬영하면 AI 판독을 위해 사진을 AWS Bedrock으로 보내요.")
-        uploaded = st.camera_input("고지서 찍기", key=f"camera-{ss.serial}", resolution="1080p")
-        st.button("돌아가서 사진 가져오기", key="camera-back", icon=":material/arrow_back:",
-                  on_click=clear_document, width="stretch")
-        st.caption("카메라를 쓸 수 없다면 휴대폰으로 미리 찍은 사진을 가져오세요.")
+def receive_upload(value):
+    if (type(value) is dict and set(value) == {"sample", "nonce"}
+            and value["nonce"] == ss.upload_nonce and type(value["sample"]) is str
+            and value["sample"] in examples.SAMPLES):
+        ss.sample = value["sample"]
+        ss.reading = examples.example_reading(ss.sample)
     else:
-        st.html('<div class="ch-safe"><strong>이름·주소·주민번호 등은 가려 주세요.</strong><br>'
-                '사진은 AI 판독용으로만 전송돼요.</div>')
-        st.button("고지서 찍기", type="primary", icon=":material/photo_camera:", key="camera-start",
-                  on_click=open_camera, width="stretch")
-        uploaded = st.file_uploader("사진 가져오기", type=["png", "jpg", "jpeg", "webp"],
-                                    key=f"upload-{ss.serial}", label_visibility="collapsed")
-        st.html(ui.LABEL_UPLOAD, unsafe_allow_javascript=True)
-        st.html('<div class="ch-safe">5MB 이하 · JPG, PNG, WEBP</div>')
-    if uploaded is not None:
-        ss.to_top = True
-        ss.pop("camera", None)
-        raw = uploaded.getvalue()
-        sample = examples.DIGESTS.get(hashlib.sha256(raw).hexdigest())
-        if sample:
-            ss.sample, ss.reading = sample, examples.example_reading(sample)
+        try:
+            raw = privacy_bridge.decode_review(value, ss.upload_nonce)
+        except ValueError as exc:
+            ss.error = str(exc)
         else:
             read_upload(raw)
-        st.rerun()
-    if ss.get("camera"):
-        return
+    ss.to_top = True
+    st.rerun()
+
+
+def practice_menu():
     with st.expander("예시로 연습하기", icon=":material/menu_book:", key="examples"):
         st.caption("실제 사진이 없어도 해 볼 수 있어요. 연습한 내용은 저장되지 않아요.")
         thumbnails = st.checkbox("예시 사진도 함께 보기", key="thumbnails")
@@ -180,8 +178,7 @@ def verify(r, stage, sample):
         large(str(r.fields.get("title") or DOC_TYPES[v["doc_type"]]))
         large(f"고지서에 적힌 금액  {v['amount']:,}원")
         st.html(f'<div class="ch-date">{STAGE_LABELS[stage]} · {ui.date_text(v["due_date"])}</div>')
-        if not sample:
-            st.text("문서에 적힌 문의 번호 (진위 미확인)  " + (v["phone"] or "읽지 못했어요"))
+
     if sample:
         for label, image in examples.lesson_rows(sample):
             if label in ("금액", "기한"):
@@ -194,12 +191,12 @@ def verify(r, stage, sample):
             st.image(str(examples.ROOT / sample))
     else:
         # 확인 전까지 세션 메모리에만 둔다. 공개 미디어 URL 또는 파일을 만들지 않는다.
-        with st.expander("내 사진과 대조하기", expanded=True):
+        with st.expander("확인한 세 줄과 대조하기", expanded=True):
             st.write(info["lesson"])
             file = ss.get("preview")
             if file is not None:
                 data = base64.b64encode(file).decode("ascii")
-                st.html(f'<img alt="내가 올린 고지서" style="width:100%" src="data:image/png;base64,{data}">')
+                st.html(f'<img alt="가림 처리 후 보낸 부분" style="width:100%" src="data:image/png;base64,{data}">')
             else:
                 st.write("원본 고지서의 제목, 금액, 날짜 옆 글씨와 비교해 주세요.")
     if st.button("사진과 같아요 · 나만 보기", type="primary", key="confirm", width="stretch"):
@@ -292,7 +289,6 @@ def result(r, stage, sample):
     doc, amount, due = v["doc_type"], v["amount"], v["due_date"]
     left = (dt.date.fromisoformat(due) - today).days
     info = guidance.guide(doc, stage, left)
-    st.html(ui.summary(DOC_TYPES[doc], amount, due, stage, left, practice=bool(sample)))
     summary = f"{DOC_TYPES[doc]}. 고지서 금액 {amount:,}원. {STAGE_LABELS[stage]}은 {ui.date_text(due)}."
     listen(info, summary + " " + info["headline"] + " " + info["action"], doc, stage, amount, due)
     # 기한에 대한 설명은 숫자와 함께, 행동은 한 가지부터 읽을 수 있게 보여 준다.
@@ -304,6 +300,13 @@ def result(r, stage, sample):
     st.html(f'<div class="ch-next"><strong>오늘 할 일</strong>{html.escape(action)}</div>')
     if stage == "opinion" and left >= 0:
         st.warning("감경된 금액을 내면 의견 제출이나 이의 제기를 할 수 없어요. 내용이 다르면 내기 전에 먼저 확인하세요.")
+    if sample and doc in {"electricity", "gas"}:
+        with st.expander("납부 계좌 확인하기 · 연습", icon=":material/account_balance:"):
+            if doc == "electricity":
+                st.write("이 예시는 자동이체 계좌예요. 돈을 보낼 계좌로 안내하지 않아요.")
+            else:
+                st.write("이 예시의 납부 계좌는 가상은행 111-••••-••••-44예요. 실제로 송금할 수 없어요.")
+            st.caption("실제 고지서는 이 기기에서만 원본을 대조해요. 계좌가 맞는지 발급 기관에 확인하세요.")
     with st.expander(benefit_label(doc, stage), icon=":material/savings:", key=f"options-{ss.serial}"):
         benefits(v, stage)
     ask_for_help(info, doc, v.get("phone"))
@@ -320,7 +323,7 @@ def result(r, stage, sample):
         details(r, sample, stage)
 
 
-home = not any(ss.get(k) for k in ("camera", "reading", "error"))
+home = not ss.get("reading") and not ss.get("error")
 st.html(ui.brand(home))
 anchor = st.empty()
 if ss.pop("to_top", False):
@@ -329,16 +332,30 @@ if ss.pop("to_top", False):
     });</script>""", unsafe_allow_javascript=True)
 if token and hh is None:
     st.warning("우리 집 주소를 확인하지 못했어요. 기존 목록을 찾으려면 저장한 주소를 확인하세요.")
-if not ss.get("reading") and not ss.get("error"):
-    open_document()
+# 컴포넌트의 위치와 키를 유지한다. 결과를 볼 때도 원본은 기기 안에만 있다.
+reading = ss.get("reading")
+doc = reading.values["doc_type"] if reading else None
+stage = pipeline.stage_of(reading) if reading else "unknown"
+ready = bool(reading and ss.get("confirmed") and stage != "unknown" and reading.ok and reading.supported)
+summary_slot = st.empty()
+if ready:
+    v = reading.values
+    left = (dt.date.fromisoformat(v["due_date"]) - today).days
+    summary_slot.html(ui.summary(DOC_TYPES[doc], v["amount"], v["due_date"], stage, left,
+                                 practice=bool(ss.get("sample"))))
+if not ss.get("sample"):
+    phase = "pick" if home else "error" if ss.get("error") else "result" if ready else "verify"
+    value = privacy_bridge.capture(nonce=ss.upload_nonce, phase=phase, doc=doc)
+    if home and value is not None:
+        receive_upload(value)
+if home:
+    practice_menu()
 else:
     sample = ss.get("sample")
     if ss.get("error"):
         st.error(ss.error)
     else:
-        reading = ss.reading
-        stage = pipeline.stage_of(reading)
-        if ss.get("confirmed") and stage != "unknown" and reading.ok and reading.supported:
+        if ready:
             result(reading, stage, sample)
         else:
             if sample:
@@ -352,6 +369,6 @@ if home or (hh and not ss.get("sample") and ss.get("confirmed")):
         family_list(conn, hh, today)
 if home:
     st.html('<div class="ch-footer">전기요금, 도시가스요금, 건강보험료, 지방세와 과태료 고지서를 읽어요.<br>'
-            '사진은 AWS Bedrock으로 보내며 챙김에 저장하지 않아요.</div>')
+            '확인한 부분만 AWS Bedrock에 보내요. 사진은 챙김에 저장하지 않아요.</div>')
 else:
     st.caption("챙김은 납부나 신청을 대신하지 않아요. 정확한 내용은 발급 기관에 확인하세요.")

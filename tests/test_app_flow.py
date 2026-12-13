@@ -1,4 +1,5 @@
-"""Streamlit 사용자 흐름. 임시 DB와 합성 사진만 사용하며 모델과 통신하지 않는다."""
+"""Streamlit 사용자 흐름. 브라우저가 보낸 값은 모의로 넣고, 서버 검증은 그대로 실행한다."""
+import base64
 import datetime as dt
 from pathlib import Path
 
@@ -7,14 +8,45 @@ from streamlit.testing.v1 import AppTest
 
 import examples
 import pipeline
+import privacy_bridge
 from notice_server import connect, list_deadlines
 from test_pipeline import png_bytes
+
+
+class BrowserCapture:
+    """Streamlit은 재실행 시 같은 컴포넌트 값을 다시 전달할 수 있다."""
+    def __init__(self):
+        self.value = None
+        self.calls = []
+
+    def __call__(self, *, nonce, phase, doc):
+        self.calls.append((nonce, phase, doc))
+        return self.value
+
+
+def reviewed(at):
+    # 캔버스 전송부처럼 JFIF(APP0)까지 제거한 합성 JPEG를 사용한다.
+    photo = png_bytes(fmt="JPEG")
+    if photo[2:4] == b"\xff\xe0":
+        photo = photo[:2] + photo[4 + int.from_bytes(photo[4:6], "big"):]
+    return {"v": 1, "nonce": at.session_state["upload_nonce"], "reviewed": True,
+            "image": base64.b64encode(photo).decode("ascii")}
+
+
+def deliver(at, value):
+    privacy_bridge.capture.value = value
+    try:
+        at.run()
+        assert not at.exception, [e.message for e in at.exception]
+    finally:
+        privacy_bridge.capture.value = None
 
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     db = tmp_path / "app.db"
     monkeypatch.setenv("CHAENGGIM_DB", str(db))
+    monkeypatch.setattr(privacy_bridge, "capture", BrowserCapture())
     monkeypatch.setattr(pipeline, "bedrock_client", lambda: pytest.fail("예기치 않은 외부 호출"))
     at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=15)
     at.run()
@@ -34,12 +66,17 @@ def upload(at, monkeypatch, name="fine-01.png", ambiguous=False):
     if ambiguous:
         r.fields_b.clear()
     monkeypatch.setattr(pipeline, "read_notice", lambda _: r)
-    at.file_uploader[0].set_value(("my-photo.png", png_bytes(), "image/png")).run()
-    assert not at.exception
+    deliver(at, reviewed(at))
 
 
 def count(conn, table="deadlines"):
     return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def assert_no_activity(conn):
+    assert count(conn) == count(conn, "households") == 0
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").fetchone():
+        assert count(conn, "usage") == 0
 
 
 def test_examples_isolated_and_reset(app):
@@ -61,11 +98,38 @@ def test_examples_isolated_and_reset(app):
 
 def test_uploaded_bundled_sample_cannot_be_shared(app):
     at, conn = app
-    data = (examples.ROOT / "fine-02.png").read_bytes()
-    at.file_uploader[0].set_value(("renamed.png", data, "image/png")).run()
+    # 브라우저가 SHA-256 일치 시 원본 대신 보내는 두 필드만 전달한다.
+    deliver(at, {"sample": "fine-02.png", "nonce": at.session_state["upload_nonce"]})
+    assert at.session_state["sample"] == "fine-02.png"
     click(at, "confirm")
     assert not any(b.key == "save" for b in at.button)
-    assert count(conn) == 0
+    assert not at.get("download_button")
+    assert_no_activity(conn)
+
+
+@pytest.mark.parametrize("change", [
+    {"original": "private-test-original"}, {"reviewed": False}, {"reviewed": 1},
+    {"reviewed": "true"}, {"nonce": "wrong-session-00000000"}, {"sample": "fine-01.png"},
+])
+def test_invalid_review_never_reaches_reading_or_storage(app, monkeypatch, change):
+    at, conn = app
+    monkeypatch.setattr(pipeline, "read_notice", lambda _: pytest.fail("검증되지 않은 판독 요청"))
+    deliver(at, reviewed(at) | change)
+    assert "reading" not in at.session_state
+    assert not any(b.key in {"confirm", "save"} for b in at.button)
+    assert all("private-test-original" not in e.value for e in at.error)
+    assert_no_activity(conn)
+
+
+@pytest.mark.parametrize("change", [
+    {"nonce": "wrong-session-00000000"}, {"sample": "unknown.png"}, {"original": "private-test-original"},
+])
+def test_sample_requires_known_name_nonce_and_no_other_fields(app, change):
+    at, conn = app
+    deliver(at, {"sample": "fine-01.png", "nonce": at.session_state["upload_nonce"]} | change)
+    assert "sample" not in at.session_state and "reading" not in at.session_state
+    assert not any(b.key == "confirm" for b in at.button)
+    assert_no_activity(conn)
 
 
 def test_private_then_share_and_complete_opinion(app, monkeypatch):
