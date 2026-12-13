@@ -213,11 +213,11 @@ def details(r, sample, stage):
                     else:
                         st.warning("지금 사람이 많아요. 잠시 뒤 다시 시도해 주세요.")
             if "more" in ss:
-                extra = [line for line in ss.more if line.startswith(("늦으면", "도움받을 길"))]
-                for line in extra:
-                    large(line)
-                if not extra:
-                    st.caption("추가 설명을 확인하지 못해 계산 결과만 보여 드려요.")
+                large(f"한 달 뒤 예상 합계는 {amount + added:,}원이에요. 고지 금액과 추가 금액을 합한 값이에요.")
+                help_line = pipeline.verified_help(doc, ss.more)
+                if help_line not in ss.more:
+                    st.caption("추가 해설의 근거를 확인하지 못해 미리 검토한 안내를 보여 드려요.")
+                large(help_line)
 
 
 def benefits(v, stage):

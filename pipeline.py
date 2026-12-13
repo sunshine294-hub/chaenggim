@@ -241,7 +241,9 @@ def read_notice(png: bytes, client=None) -> Reading:
     """두 번 판독하고 비교한다. png는 normalize_image 결과. 이미지는 어디에도 저장하지 않는다."""
     client = client or bedrock_client()
     from concurrent.futures import ThreadPoolExecutor
+    from photo_readability import enhance_photo
 
+    png = enhance_photo(png)
     with ThreadPoolExecutor(2) as ex:
         fa = ex.submit(converse, client, png, PROMPT_A)
         fb = ex.submit(converse, client, variant_b(png), PROMPT_B, 300)
@@ -340,6 +342,30 @@ async def explain_async(r: Reading, household_id: str, db_path: str | None = Non
 
 
 LINE_LABELS = ("무엇", "얼마·언제까지", "늦으면", "도움받을 길")
+
+# 고지된 지방세와 고지 전 유예는 적용 조문이 다르다. 횟수는 시행규칙까지 확인한다.
+_HELP = {
+    "local_tax": ("지방세징수법 제25조의2", "이미 고지된 세금을 기한 안에 내기 어렵다면 세무 부서에 징수유예 요건을 문의하세요."),
+    "health_insurance": ("국민건강보험법 제82조, 국민건강보험법 시행규칙 제55조",
+                         "보험료를 3회 이상 체납했다면 공단에 분할납부 신청과 승인 조건을 문의하세요."),
+    "electricity": ("한전 전기공급약관 제67조", "한전에 복지할인 대상과 신청 방법을 문의하세요."),
+    "gas": ("도시가스사업법 제20조의3", "도시가스사에 요금 경감 대상과 신청 방법을 문의하세요."),
+}
+
+
+def verified_help(doc: str, lines: list[str]) -> str:
+    """앱의 추가 해설에서 문서별 근거가 빠지거나 다른 경우 검토된 안내로 대체한다."""
+    citation, fallback = _HELP[doc]
+    line = next((s for s in lines if s.startswith("도움받을 길:")), "")
+    refs = re.findall(r"제\s*\d+\s*조(?:의\d+)?", line)
+    expected = re.findall(r"제\s*\d+\s*조(?:의\d+)?", citation)
+    # 단순히 납부가 어렵다는 이유만으로 신청할 수 있다고 단정하지 않는다.
+    qualified = doc != "local_tax" or any(word in line for word in ("재해", "질병", "요건", "사유", "조건"))
+    if (qualified and all(part in line for part in citation.split(", ")) and refs == expected
+            and not extract(line).phones and not extract(line).amounts
+            and not re.search(r"확정|무조건|반드시 승인|https?://", line)):
+        return line
+    return f"도움받을 길: {fallback} ({citation})"
 
 
 def clean_lines(text: str | None) -> list[str]:
