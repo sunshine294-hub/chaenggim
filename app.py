@@ -11,6 +11,7 @@ import streamlit as st
 
 import examples
 import guidance
+import mobile_voice
 import pipeline
 import reductions
 from family import family_list, save_choice
@@ -119,15 +120,21 @@ def open_document():
                 st.rerun()
 
 
-def assistance(info, text, doc):
-    st.iframe(guidance.speech_html(text), height=128, alt="한국어로 안내 듣기")
+def assistance(info, text, doc, stage="unknown", amount=None, due=None):
+    try:
+        parts = mobile_voice.clips_for(info, doc, stage, amount, due)
+    except (KeyError, ValueError):
+        # 숫자를 정확히 표현할 수 없을 때 잘못된 음원을 재생하지 않는다.
+        parts = None
+    st.iframe(guidance.speech_html(text, parts=parts), height=164, alt="한국어로 안내 듣기")
     with st.expander("기관에 전화할 때 이렇게 물어보세요"):
         large("“" + info["question"] + "”")
         st.caption("발급 기관의 공식 홈페이지에서 대표번호를 확인하세요. 고지서에 적힌 번호의 진위는 확인하지 못해요.")
         if doc in CONTACTS and not ss.get("sample"):
             label, url = CONTACTS[doc]
             st.markdown(f"기관 안내 · [{label}]({url})")
-        st.iframe(guidance.speech_html(info["question"]), height=128, alt="전화 질문 듣기")
+        st.iframe(guidance.speech_html(info["question"], parts=[info["question"]]),
+                  height=164, alt="전화 질문 듣기")
     with st.expander("가족에게 문구만 보내 도움 요청하기"):
         st.caption("문구를 복사해 직접 보내세요. 금액, 가족 상황, 우리 집 주소는 들어가지 않아요.")
         st.code(info["family"], language=None, wrap_lines=True)
@@ -263,7 +270,8 @@ def result(r, stage, sample):
     if not sample and v["phone"]:
         st.text("문서에 적힌 문의 번호 (진위 미확인)  " + v["phone"])
     details(r, sample, stage)
-    assistance(info, summary + ". " + info["headline"] + " " + info["action"], doc)
+    assistance(info, summary + ". " + info["headline"] + " " + info["action"],
+               doc, stage, v["amount"], v["due_date"])
     with st.expander("감면·분할납부가 가능한지 확인하기", key=f"options-{ss.serial}"):
         benefits(v, stage)
     st.subheader("다음에 챙길 일")

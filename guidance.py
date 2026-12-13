@@ -1,7 +1,11 @@
 """고지서 단계에 맞춘 쉬운 안내와 기기 내 한국어 읽기 도구."""
 from __future__ import annotations
 
+import base64
 import html
+from zipfile import BadZipFile
+
+import mobile_voice
 
 
 # 신청 가능 여부나 적용 시기를 단정하지 않고 기관에 물어볼 질문으로 안내한다.
@@ -81,9 +85,15 @@ def guide(doc_type: str, stage: str, days_left: int) -> dict[str, str]:
     return {"headline": headline, "action": action, "question": question, "family": family, "lesson": lesson}
 
 
-def speech_html(text: str) -> str:
-    """외부 요청 없이 브라우저에서 로컬로 표시한 한국어 음성만 사용한다."""
-    return _SPEECH_HTML.replace("{{message}}", html.escape(text))
+def speech_html(text: str, *, parts=None) -> str:
+    """미리 만든 음원을 직접 재생하고 음원 오류 시 기기의 한국어 음성으로 전환한다."""
+    audio = ""
+    if parts:
+        try:
+            audio = base64.b64encode(mobile_voice.compose(parts)).decode("ascii")
+        except (KeyError, OSError, BadZipFile):
+            pass
+    return _SPEECH_HTML.replace("{{audio}}", audio).replace("{{message}}", html.escape(text))
 
 
 _SPEECH_HTML = """<!doctype html>
@@ -96,10 +106,13 @@ button { background: #165754; color: white; border: 2px solid #165754; border-ra
          font: inherit; font-weight: 700; min-height: 50px; flex: 1; cursor: pointer; }
 button:disabled { color: #4a5055; background: #e6eaed; border-color: #e6eaed; cursor: default; }
 button:focus-visible { outline: 3px solid #ea8f00; outline-offset: -4px; }
-p { margin: 6px 0 0; word-break: keep-all; }
+p { margin: 5px 0 0; word-break: keep-all; font-size: 16px; }
+audio { width:100%; height:40px; margin-top:5px; }
+audio:not([hidden]) { display:block; }
 </style></head><body>
 <div><button id="read" disabled>읽어 주기</button><button id="stop" disabled>멈춤</button></div>
-<p id="status" role="status" aria-live="polite">기기에서 한국어 음성을 찾고 있어요.</p>
+<audio id="player" aria-label="한국어 음성 재생 위치와 속도" controls preload="metadata" hidden></audio>
+<p id="status" role="status" aria-live="polite">안내 음성을 준비하고 있어요.</p>
 <span hidden id="message">{{message}}</span>
 <script>
 (() => {
@@ -107,6 +120,72 @@ p { margin: 6px 0 0; word-break: keep-all; }
   const stop = document.getElementById('stop');
   const status = document.getElementById('status');
   const text = document.getElementById('message').textContent.trim();
+  const player = document.getElementById('player');
+  const audio = '{{audio}}';
+  let bus;
+  try { bus = new BroadcastChannel('chaenggim-guidance'); } catch {}
+  const announce = () => bus?.postMessage('playing');
+  if (audio && player.canPlayType('audio/mpeg')) {
+    let failed = false;
+    const pause = () => {
+      if (!player.paused) player.pause();
+    };
+    const onRead = () => {
+      if (player.ended) player.currentTime = 0;
+      const started = player.play();
+      if (started) started.catch(e => {
+        if (failed || e.name === 'AbortError') return;
+        if (e.name === 'NotSupportedError') return fallback();
+        status.textContent = '아래 재생 버튼을 직접 눌러 주세요.';
+      });
+    };
+    const onStop = pause;
+    function fallback() {
+      if (failed) return;
+      failed = true;
+      pause();
+      player.hidden = true;
+      read.removeEventListener('click', onRead);
+      stop.removeEventListener('click', onStop);
+      read.disabled = stop.disabled = true;
+      localSpeech();
+    }
+    player.addEventListener('error', fallback);
+    player.addEventListener('play', () => {
+      announce();
+      read.textContent = '읽어 주기';
+      read.disabled = true;
+      stop.disabled = false;
+      status.textContent = '읽고 있어요.';
+    });
+    player.addEventListener('pause', () => {
+      if (failed) return;
+      read.disabled = false;
+      stop.disabled = true;
+      if (player.currentTime && !player.ended) {
+        read.textContent = '이어서 듣기';
+        status.textContent = '잠시 멈췄어요.';
+      }
+    });
+    player.addEventListener('ended', () => {
+      read.disabled = false;
+      read.textContent = '다시 듣기';
+      stop.disabled = true;
+      status.textContent = '다 읽었어요.';
+    });
+    read.addEventListener('click', onRead);
+    stop.addEventListener('click', onStop);
+    if (bus) bus.onmessage = pause;
+    window.addEventListener('pagehide', pause);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
+    player.hidden = false;
+    read.disabled = false;
+    status.textContent = '한국어 음성이 설치되어 있지 않아도 들을 수 있어요.';
+    player.src = 'data:audio/mpeg;base64,' + audio;
+    return;
+  }
+  localSpeech();
+  function localSpeech() {
   const synth = window.speechSynthesis;
   if (!synth || !window.SpeechSynthesisUtterance || !synth.getVoices) {
     status.textContent = '이 브라우저에서는 읽어 주기를 사용할 수 없어요.';
@@ -151,12 +230,15 @@ p { margin: 6px 0 0; word-break: keep-all; }
     }
     utterance.onend = () => finish('다 읽었어요.');
     utterance.onerror = () => finish('읽지 못했어요. 기기의 음성 설정을 확인해 주세요.');
+    announce();
     try { synth.speak(utterance); } catch { utterance.onerror(); }
   });
   stop.addEventListener('click', cancel);
+  if (bus) bus.onmessage = cancel;
   window.addEventListener('pagehide', cancel);
   document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
   synth.addEventListener('voiceschanged', () => refresh());
   refresh();
+  }
 })();
 </script></body></html>"""
